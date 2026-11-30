@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# 辞書の元データ（大きいので入れない。README の手順で入手する）
+JMdict_e
+JMdict_e.gz
+*.jsonl
+*.jsonl.gz
+
+# Python
+__pycache__/
+*.pyc

@@ -1,0 +1,1711 @@
+<!doctype html>
+<!--
+  ============================================================
+  この単語って？ テスト版
+  ============================================================
+  1台のPCをみんなで囲んで遊ぶための補助アプリ（オフラインで動く）。
+  山札・タイマー・投票・得点計算・辞書の判定をアプリが担当し、説明と質問は口頭で行う。
+
+  フォルダの中身
+    index.html          … このファイル（ゲーム本体）
+    dict.js             … 判定用の辞書データ（約22万語。tools/make_dict.py で作る。なくても遊べる）
+    tools/make_dict.py  … JMdict と日本語版ウィクショナリーから dict.js を作り直すスクリプト
+
+  ファイルの構成
+    1. <style>   … 見た目（色・レイアウト・カードの形など）
+    2. <body>    … 画面の骨組み。中身はスクリプトが毎回書き換える
+                    ・#main  … 左の大きな欄（今のフェーズの画面）
+                    ・#side  … 右の欄（得点・早見表・履歴）
+                    ・#rulesDlg … 「ルール」ボタンで開く説明
+    3. <script>  … ゲームの中身
+          [1] 文字データ（濁点・半濁点・小さい文字・伸ばし棒の変換）
+          [2] 山札の配分（3種類のプリセット）
+          [3] 点数表
+          [4] ゲームの状態 S と保存
+          [5] 小さな道具（よく使う短い関数）
+          [6] タイマー
+          [7] ゲームの進行（ターンの開始・カードを引く・得点の反映）
+          [8] 設定画面の読み取り
+          [9] 操作（ボタンが押されたときの処理）
+        [10] 描画（状態 S から画面を作る）
+        [11] 振り返り集計（終了画面）
+
+  基本の仕組み
+    ・ゲームの状態はすべて変数 S に入っている。
+    ・ボタンには data-act="〇〇" が付いていて、押されると act('〇〇') が呼ばれる。
+    ・act() で S を書き換えたら、最後に render() で画面を丸ごと作り直す。
+    ・render() のたびに S をブラウザ（localStorage）に保存するので、
+      ページを閉じても続きから遊べる。
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 安全のための設定（CSP）：外部との通信や、外部のスクリプト・画像の読み込みをすべて禁止する。
+     読み込めるのはこのページの中身と、同じ場所の dict.js だけ（file: は index.html を直接開いた場合のため） -->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'unsafe-inline' file:; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>この単語って？ テスト版</title>
+<style>
+  /* ---------- 色の定義（ここを変えると全体の色が変わる） ---------- */
+  :root{
+    --bg:#f4efe4;        /* 背景 */
+    --panel:#ffffff;     /* 白い枠の背景 */
+    --ink:#24211c;       /* 文字 */
+    --muted:#7a7268;     /* 薄い文字 */
+    --line:#e6dfd1;      /* 線 */
+    --soft:#f1ebdf;      /* 薄い地（チップ・タイマーのバーの地） */
+    --accent:#c8553d;    /* メインのボタン */
+    --accent-dark:#a8432e;
+    --accent-soft:#fbe9e3;
+    --accent-ink:#fff;
+    --real:#2f7d5b;      /* 「本物」「ある」の緑 */
+    --real-soft:#e6f3ec;
+    --fake:#8a3fb0;      /* 「偽物」「ない」の紫 */
+    --fake-soft:#f3eaf9;
+    --tile:#fffaf0;      /* カードの地の色 */
+    --tile-line:#d9cfb8; /* カードの縁 */
+    --warn:#d33;         /* 警告・マイナス点 */
+    --warn-soft:#fdecea;
+    --shadow:0 1px 2px rgba(60,45,20,.05),0 8px 24px rgba(60,45,20,.06);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+        font-family:"Hiragino Sans","Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif;line-height:1.6}
+
+  /* ---------- 上の帯（タイトル・ルール・最初に戻る）。スクロールしても上に残る ---------- */
+  header{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:10px 24px;
+          background:rgba(255,255,255,.92);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);border-bottom:1px solid var(--line)}
+  header h1{font-size:20px;margin:0;letter-spacing:.5px}
+  header h1 .q{color:var(--accent)}
+  header .info{color:var(--muted);font-size:14px}
+  header .spacer{flex:1}
+  header h1,header button{white-space:nowrap}
+
+  /* ---------- 全体のレイアウト：左にメイン、右に得点欄 ---------- */
+  .layout{display:grid;grid-template-columns:1fr 280px;gap:20px;padding:20px 24px;max-width:1200px;margin:0 auto}
+  .layout>*{min-width:0}
+  /* 画面が狭いときは1列にする */
+  @media (max-width:860px){.layout{grid-template-columns:minmax(0,1fr);padding:16px}}
+
+  /* ---------- 白い枠・見出し・文字 ---------- */
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px 22px;box-shadow:var(--shadow)}
+  .panel+.panel{margin-top:16px}
+  .subpanel{background:#fdfbf6;border:1px solid var(--line);border-radius:12px;padding:14px 16px}  /* 枠の中の小さな枠 */
+  h2{font-size:22px;margin:0 0 12px}
+  h3{font-size:16px;margin:16px 0 8px}
+  .muted{color:var(--muted)}
+  .small{font-size:13px}
+  .center{text-align:center}
+  .hint{margin:-4px 0 0;font-size:13px;color:var(--muted)}   /* 見出しの下の操作説明 */
+
+  /* ---------- ボタン ---------- */
+  button{font:inherit;color:var(--ink);cursor:pointer;border:1px solid var(--line);background:#fff;border-radius:10px;padding:8px 16px;
+         transition:transform .08s,box-shadow .15s,border-color .15s,background-color .15s,filter .15s}
+  button:hover:not(:disabled){border-color:#b9ae9b}
+  button:active:not(:disabled){transform:translateY(1px)}
+  button:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(200,85,61,.35)}
+  button:disabled{opacity:.4;cursor:not-allowed}
+  button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:bold;box-shadow:0 3px 0 var(--accent-dark)}
+  button.primary:hover:not(:disabled){background:#d4604a;border-color:#d4604a}
+  button.primary:active:not(:disabled){transform:translateY(2px);box-shadow:0 1px 0 var(--accent-dark)}
+  button.big{font-size:20px;padding:14px 28px;border-radius:12px}
+  button.real{background:var(--real);color:#fff;border-color:var(--real)}
+  button.fake{background:var(--fake);color:#fff;border-color:var(--fake)}
+  button.real:hover:not(:disabled),button.fake:hover:not(:disabled){filter:brightness(1.08)}
+  button.on{outline:3px solid var(--ink);outline-offset:2px}   /* 選択中の印 */
+
+  /* ---------- 並べ方の部品 ---------- */
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}  /* 横並び */
+  .stack>*+*{margin-top:12px}                                    /* 縦並びの間隔 */
+
+  /* ---------- フェーズの進み具合（①引く〜⑥公開）と見出し ---------- */
+  .steps{display:flex;flex-wrap:wrap;gap:4px;margin:0;padding:0;list-style:none}
+  .steps li{font-size:12px;padding:3px 10px;border-radius:999px;background:var(--soft);color:var(--muted);white-space:nowrap}
+  .steps li.done{background:var(--real-soft);color:var(--real)}
+  .steps li.now{background:var(--accent);color:#fff;font-weight:bold}
+  .phase-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
+  .phase-head h2{margin:0}
+  .steps+.phase-head{margin-top:10px}   /* 進み具合と見出しの間（.stack の外でも同じ間隔に） */
+  .chip{display:inline-flex;align-items:center;gap:4px;font-size:13px;padding:3px 12px;border-radius:999px;background:var(--soft)}
+  .chip.parent{background:var(--accent-soft);color:var(--accent-dark);font-weight:bold}
+
+  /* ---------- 入力欄（設定画面） ---------- */
+  input[type=text],input[type=number],textarea,select{font:inherit;color:var(--ink);padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:#fff}
+  input[type=text]:focus,input[type=number]:focus,textarea:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(200,85,61,.15)}
+  input[type=checkbox]{accent-color:var(--accent);width:16px;height:16px;vertical-align:-2px}
+  select,input[type=text],textarea{max-width:100%;min-width:0}
+  input[type=number]{width:80px}
+  textarea{width:100%;min-height:90px;font-size:15px}
+  label.field{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+  span.field{display:flex;flex-wrap:wrap;gap:6px 14px}
+  .grid2{display:grid;grid-template-columns:auto 1fr;gap:10px 16px;align-items:center}  /* 「項目名｜入力欄」の2列 */
+  .grid2>*{min-width:0}
+  .grid2>span:not(.field){white-space:nowrap;color:var(--muted);font-size:14px}
+  .setup-sec h3{margin:0 0 10px;font-size:15px}
+  .player-row input[type=text]{flex:1;min-width:120px;max-width:280px}
+  .player-row .num{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:50%;
+                   background:var(--accent-soft);color:var(--accent-dark);font-size:13px;font-weight:bold}
+  .player-row button{padding:6px 12px}
+  @media (max-width:560px){
+    .grid2{grid-template-columns:1fr}
+    .grid2>span:not(.field){margin-top:6px;font-weight:bold;color:var(--ink)}
+    header{padding:10px 16px}
+    header .info{display:none}
+    .panel{padding:16px}
+    button.big{font-size:18px;padding:12px 20px}
+  }
+
+  /* ---------- タイマー（残り10秒で赤、時間切れで点滅）。下のバーは残り時間の割合 ---------- */
+  .timerbox{display:flex;flex-direction:column;gap:8px}
+  .timer{font-size:52px;line-height:1.1;font-weight:bold;font-variant-numeric:tabular-nums;letter-spacing:1px}
+  .timer.low{color:var(--warn)}
+  .timer.zero{color:var(--warn);animation:blink 1s steps(2) infinite}
+  @keyframes blink{50%{opacity:.3}}
+  .timerbar{height:8px;max-width:440px;background:var(--soft);border-radius:999px;overflow:hidden}
+  .timerbar>i{display:block;height:100%;width:100%;background:var(--accent);border-radius:999px;transition:width .1s linear}
+  .timerbar.low>i{background:var(--warn)}
+  @media (max-width:560px){.timer{font-size:42px}}
+
+  /* ---------- 文字カード ---------- */
+  .tiles{display:flex;gap:10px;flex-wrap:wrap;min-height:96px;padding:12px;border:2px dashed var(--line);border-radius:12px;align-items:flex-start;background:#fdfbf6}
+  .tiles.word{border-style:solid;border-color:#efc6b8;background:#fff6f1;container-type:inline-size}   /* 並べた単語の欄 */
+  .tilebox{display:flex;flex-direction:column;align-items:center;gap:6px}  /* カード＋下の小ボタン */
+  .tile{width:var(--ts,60px);height:calc(var(--ts,60px) * 1.12);display:flex;align-items:center;justify-content:center;
+        font-size:calc(var(--ts,60px) * .56);font-weight:bold;color:var(--ink);
+        background:linear-gradient(#fffefa,#fbf2df);border:1.5px solid var(--tile-line);border-radius:10px;
+        box-shadow:0 3px 0 var(--tile-line),0 6px 12px rgba(80,60,20,.08);user-select:none}
+  button.tile{padding:0}
+  button.tile:hover:not(:disabled){transform:translateY(-2px);border-color:#c4b694}
+  button.tile:active:not(:disabled){transform:translateY(1px);box-shadow:0 1px 0 var(--tile-line)}
+  .tile.wild{background:linear-gradient(#fff8d8,#ffeeb0);border-color:#e0b84a;box-shadow:0 3px 0 #e0b84a,0 6px 12px rgba(150,110,0,.12)}  /* ★（ワイルドカード） */
+  .tile.bad{background:#ffe3e0;border-color:var(--warn);box-shadow:0 3px 0 var(--warn);color:var(--warn)}  /* 使えない「ー」 */
+  .tile.fresh{animation:pop .3s cubic-bezier(.3,1.5,.5,1)}   /* 引いたばかりのカード */
+  @keyframes pop{from{transform:scale(.5) rotate(-8deg);opacity:0}to{transform:none;opacity:1}}
+  /* 並べた単語：枚数（--n）が多いときはカードを少し小さくして、なるべく1行に収める */
+  .tiles.word .tilebox{--ts:clamp(44px, calc((100cqw - (var(--n) - 1) * 10px) / var(--n) - 48px), 60px)}
+  select.mini{font-size:12px;padding:1px 4px;border-radius:6px}
+  .tilebox .mini{font-size:12px;padding:2px 10px;border-radius:999px}
+  .tilerow{display:flex;align-items:center;gap:2px}   /* 並べた単語の「◀ カード ▶」 */
+  .arrow{padding:0;width:22px;height:calc(var(--ts,60px) * 1.12);font-size:12px;border-radius:6px;color:var(--muted)}
+  .arrow:hover:not(:disabled){color:var(--ink)}
+  .arrow:disabled{visibility:hidden}                  /* 端のカードの使えない矢印は隠す */
+  @media (max-width:560px){   /* スマホ幅：矢印と隙間を詰めて、並べた単語を1行に多く入れる */
+    .tiles{padding:10px}
+    .tiles.word{gap:8px}
+    .tiles.word .tilebox{--ts:clamp(40px, calc((100cqw - (var(--n) - 1) * 8px) / var(--n) - 40px), 60px)}
+    .arrow{width:18px}
+    header h1{font-size:18px}
+    header button{padding:6px 12px;font-size:14px}
+  }
+  .bigword{font-size:clamp(40px,8vw,64px);font-weight:bold;letter-spacing:6px;text-align:center;padding:8px 0;line-height:1.3;word-break:break-all}  /* 説明中などの大きな単語 */
+  .bigword.sub{font-size:36px;letter-spacing:4px;padding:0}
+
+  /* ---------- 宣言・質問・投票 ---------- */
+  .declare h3{margin-top:0}
+  .askers button{font-size:17px;padding:10px 18px}
+  .cover{text-align:center;padding:28px 10px 12px}       /* 秘密投票の「〇〇さんの番」画面 */
+  .cover .who{font-size:32px;font-weight:bold}
+  .cover .eyes{font-size:40px;line-height:1}
+  .vote-btns{justify-content:center}
+  .vote-btns button{min-width:150px;font-size:24px;padding:16px 32px}
+  .vote-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--line)}
+  .vote-row .name{width:140px;font-weight:bold}
+
+  /* ---------- 公開・結果の表示 ---------- */
+  .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:13px;font-weight:bold;color:#fff;vertical-align:2px}
+  .badge.real{background:var(--real)} .badge.fake{background:var(--fake)} .badge.violation{background:var(--warn)}
+  .votes{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+  .vchip{display:inline-flex;align-items:center;gap:8px;padding:4px 5px 4px 12px;border-radius:999px;background:var(--soft);font-size:14px}
+  .vchip b{padding:1px 10px;border-radius:999px;color:#fff;font-size:13px}
+  .vchip b.yes{background:var(--real)} .vchip b.no{background:var(--fake)}
+  .result{border-radius:14px;padding:16px 18px;text-align:center}
+  .result .big{font-size:30px;font-weight:bold;line-height:1.3}
+  .result.real{background:var(--real-soft);color:var(--real)}
+  .result.fake{background:var(--fake-soft);color:var(--fake)}
+  .result.violation,.result.exists{background:var(--warn-soft);color:var(--warn)}
+  .result .how{color:var(--ink);font-size:13px;margin-top:6px}
+  .delta{display:inline-block;min-width:48px;text-align:center;padding:1px 8px;border-radius:999px;font-weight:bold;font-variant-numeric:tabular-nums}
+  .delta.plus{background:var(--real-soft);color:var(--real)}
+  .delta.minus{background:var(--warn-soft);color:var(--warn)}
+  .delta.zero{color:var(--muted)}
+  .warnbox{background:var(--warn-soft);border:1px solid #f3c2bd;border-radius:10px;padding:10px 14px}
+  .dictbox{border-radius:10px;padding:10px 14px;font-size:18px;text-align:center}   /* 辞書の判定結果 */
+  .dictbox.ok{background:var(--real-soft);border:1px solid #b5dcc6}
+  .dictbox.ng{background:#f3f1ee;border:1px solid var(--line);color:var(--muted)}
+
+  /* ---------- 終了画面 ---------- */
+  .winner{text-align:center;padding:4px 0}
+  .winner .crown{font-size:48px;line-height:1.1}
+  .winner .name{font-size:30px;font-weight:bold}
+  table.rank td{font-size:16px}
+  table.rank tr.top td{font-weight:bold}
+
+  /* ---------- 表 ---------- */
+  table{border-collapse:collapse;width:100%}
+  .panel table{display:block;overflow-x:auto}   /* 狭い画面では表の中だけ横スクロール */
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);font-size:14px}
+  th{color:var(--muted);font-weight:normal;font-size:13px}
+  th,td:first-child{white-space:nowrap}
+  .plus{color:var(--real);font-weight:bold} .minus{color:var(--warn);font-weight:bold}
+
+  /* ---------- 右の得点欄 ---------- */
+  .score-list .p{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;margin:0 -10px;border-bottom:1px solid var(--line)}
+  .score-list .p:last-child{border-bottom:none}
+  .score-list .p.parent{font-weight:bold;background:var(--accent-soft);border-radius:10px;border-bottom-color:transparent}
+  .score-list .p .pts{font-size:24px;font-weight:bold;font-variant-numeric:tabular-nums}
+  .tag{font-size:11px;background:var(--accent);color:#fff;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:1px}  /* 「親」の印 */
+
+  /* ---------- ルールの説明（ポップアップ） ---------- */
+  details summary{cursor:pointer;font-weight:bold}
+  dialog{border:none;border-radius:16px;max-width:640px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.25)}
+  dialog::backdrop{background:rgba(0,0,0,.4)}
+  .rules li{margin-bottom:4px}
+</style>
+</head>
+<body>
+<!-- 上の帯。#hinfo には「1 / 2 周目　ターン 1 / 4」などが入る -->
+<header>
+  <h1>この単語って<span class="q">？</span></h1>
+  <span class="info" id="hinfo"></span>
+  <span class="spacer"></span>
+  <button data-act="showRules">ルール</button>
+  <button data-act="abort">最初に戻る</button>
+</header>
+
+<!-- 中身は render() が毎回書き換える -->
+<div class="layout">
+  <main id="main"></main>
+  <aside id="side"></aside>
+</div>
+
+<!-- 「ルール」ボタンで開く説明。ルールを変えたらここも書き換える -->
+<dialog id="rulesDlg">
+  <h2>ルール（v4）</h2>
+  <ol class="rules">
+    <li><b>配る</b>：親は毎ターン最初に<b>★（何にでもなるカード）を1枚</b>受け取る。</li>
+    <li><b>引く（合計1分）</b>：親は山札から1枚ずつ引き、好きなところで止める（<b>★を含めて最低3枚</b>）。捨て札権を使えば、引いたカードを捨てられる（★は捨てられない。捨て札権はゲーム全体で周回数と同じ回数。使ったことは全員に見える）。</li>
+    <li><b>並べる（1分）</b>：★を含めて手札を全部使って単語を作る（存在しない単語でもよい）。濁点・半濁点・小さい文字は自由。<b>母音（あいうえお）のカードは、直前の文字と同じ母音のときだけ、カタカナ語の伸ばし棒「ー」としても使える</b>（例：こ・お・ひ・い →「こーひー」。「こ・あ・…」は不可）。★は好きな1文字になる（どれが★だったかは公開まで秘密）。カタカナ語もひらがなで並べればよい。親は「本物／偽物」をこっそり宣言する。</li>
+    <li><b>説明（1分）</b>：親が単語の意味を説明する。</li>
+    <li><b>質問</b>：親以外が1人1回ずつ質問できる。親は嘘をついてよい。</li>
+    <li><b>投票</b>：親以外が「ある／ない」を投票する。</li>
+    <li><b>公開</b>：宣言を公開する。「本物」と宣言した場合は辞書で確認する。<b>辞書の見出し語1つと読みが完全に一致し、意味も合っていれば</b>本物（設定で「意味の判定：しない」にすると、綴りが一致するだけで本物）。
+      複合語・四字熟語は見出し語として載っていればよい（「ぶたにく」○、「こうしんけんきゅう」×）。活用した形は不可（「たべる」○、「たべた」×）。
+      ただし<b>形容詞・形容動詞＋さ</b>は、もとの語が載っていれば本物（「いやしさ」「しずかさ」○。設定で切り替えられる）。
+      判定にはアプリに入っている辞書（JMdict＋日本語版ウィクショナリー）を使う。「いい年をして」のような言い回しは見出し語として認めない（ことわざ・慣用句・四字熟語は認める）。
+      固有名詞・古語・方言・俗語を認めるかどうかは設定で選べる（初期設定はすべて認める）。</li>
+  </ol>
+  <p class="muted small">★の有無と最低枚数は設定で変えられます。</p>
+  <h3>得点（N = 使ったカードの枚数。★も1枚と数える）</h3>
+  <!-- 点数表は開くたびに今の設定から作る（act('showRules') を参照） -->
+  <div id="rulesPts"></div>
+  <ul class="rules">
+    <li>本物：親は「本物の点 × 疑った人数」＋成立ボーナス（初期設定ではN）。「ある」と答えた人はそれぞれN。</li>
+    <li>偽物：親は「偽物の点 × 信じた人数」。「ない」と答えた人はそれぞれN。</li>
+    <li>「本物」と宣言したのに、その意味で辞書に載っていない（宣言違反）：親は −N×ペナルティ倍率。「ない」と答えた人はそれぞれN。</li>
+    <li>「偽物」と宣言したのに、その綴りが辞書に載っていた（実在）：<b>意味に関係なく</b>実在する言葉として扱う。親は −N×ペナルティ倍率。「ある」と答えた人はそれぞれN。</li>
+    <li>初期設定の点数は「前の2つの差を足していく」（差が2,3,5,8,13…）。設定で「偽物は1段下」や「枚数そのまま」に切り替えられます。</li>
+  </ul>
+  <p>全員が周回数ぶん親をやったら終了。合計点が一番多い人の勝ち。</p>
+  <div class="row"><button class="primary" data-act="closeRules">閉じる</button></div>
+</dialog>
+
+<!-- 判定用の辞書データ（同じフォルダの dict.js。なくても遊べるが、自動判定は出なくなる） -->
+<script src="dict.js"></script>
+<script>
+"use strict";
+
+/* ============================================================
+    [1] 文字データ
+    カードには清音（か・は など）だけが書かれていて、並べるときに
+    「゛」ボタンで 濁点・半濁点・小さい文字 に切り替えられる。
+============================================================ */
+// 同じ位置の文字どうしが対応する（例：DAKU_FROM の「か」→ DAKU_TO の「が」）
+const DAKU_FROM  = 'かきくけこさしすせそたちつてとはひふへほう';
+const DAKU_TO    = 'がぎぐげござじずぜぞだぢづでどばびぶべぼゔ';
+const HAN_FROM   = 'はひふへほ';
+const HAN_TO     = 'ぱぴぷぺぽ';
+const SMALL_FROM = 'あいうえおつやゆよわ';
+const SMALL_TO   = 'ぁぃぅぇぉっゃゅょゎ';
+
+// 1枚のカードがなれる文字の一覧を返す。
+// 例：variants('は') → ['は','ば','ぱ']、variants('つ') → ['つ','づ','っ']
+// 「゛」ボタンを押すたびに、この一覧の次の文字に切り替わる。
+// 母音（あいうえお）のカードは、カタカナ語の伸ばし棒「ー」にもなる。
+// 例：variants('お') → ['お','ぉ','ー']（「こ・お・ひ・い」→「こーひー」）
+// ただし、直前の文字と同じ母音のカードしか「ー」にできない（「こー」は「お」だけ）。
+// この判定は並べ終わってから longErrors() で行う（並び替えると直前の文字が変わるため）。
+const LONG = 'ー';
+const VOWELS = 'あいうえお';
+// 各文字の母音（ん・っ は母音なし）
+const VOWEL_ROWS = {
+  'あ': 'あかさたなはまやらわがざだばぱぁゃゎ',
+  'い': 'いきしちにひみりぎじぢびぴぃ',
+  'う': 'うくすつぬふむゆるぐずづぶぷゔぅゅ',
+  'え': 'えけせてねへめれげぜでべぺぇ',
+  'お': 'おこそとのほもよろをごぞどぼぽぉょ',
+};
+function vowelOf(ch){
+  for (const v in VOWEL_ROWS) if (VOWEL_ROWS[v].includes(ch)) return v;
+  return null;
+}
+// 文字の列 chars の i 文字目にある「ー」が伸ばす母音（直前の文字の母音。直前も「ー」ならさらに前へ）
+function longVowelAt(chars, i){
+  for (let k = i - 1; k >= 0; k--){
+    if (chars[k] !== LONG) return vowelOf(chars[k]);
+  }
+  return null;  // 先頭の「ー」は伸ばす音がない
+}
+function variants(c){
+  const v = [c];
+  let i = DAKU_FROM.indexOf(c);  if (i >= 0) v.push(DAKU_TO[i]);
+  i = HAN_FROM.indexOf(c);       if (i >= 0) v.push(HAN_TO[i]);
+  i = SMALL_FROM.indexOf(c);     if (i >= 0) v.push(SMALL_TO[i]);
+  if (VOWELS.includes(c)) v.push(LONG);
+  return v;
+}
+
+// ★（ワイルドカード）：親が毎ターン1枚受け取る、何にでもなるカード。
+// 手札では { id:-1, ch:'★', wild:true }、単語に並べると { …, wild:true, wch:'選んだ文字' } になる。
+const WILD = '★';
+const wildOn = () => (S.settings.wild || 'on') === 'on';
+// ★が選べる文字の一覧（清音・濁音・半濁音・小さい文字・伸ばし棒）
+const wildChoices = () => [...BASE46 + DAKU_TO + HAN_TO + SMALL_TO + LONG];
+// 単語に並べたカード t が、今どの文字になっているか
+const tileChar = t => t.wild ? (t.wch || WILD) : variants(t.base)[t.v];
+// 単語の中の★の文字がすべて選ばれているか
+const wildReady = () => R().word.every(t => !t.wild || t.wch);
+// 母音のカードを「ー」にしたのに、直前の文字と母音が合っていないカードの id の一覧
+// （★を「ー」にした場合は★なので自由。チェックしない）
+function longErrors(){
+  const word = R().word, chars = word.map(tileChar);
+  return word.filter((t, i) => !t.wild && chars[i] === LONG && longVowelAt(chars, i) !== t.base).map(t => t.id);
+}
+
+/* ============================================================
+    [2] 山札の配分
+    山札は「1文字＝1枚」の文字列で表す（空白は無視）。
+    例：'ああ いい う' → あ2枚・い2枚・う1枚
+============================================================ */
+const BASE46 = 'あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん';
+
+// 3段階：感覚で「よく使う／普通／あまり使わない」に分けたもの（3枚／2枚／1枚）
+const TIER3 = 'あいうかきくしたてとなにのはまるんれ';
+const TIER2 = 'えおけこさすせそちつねひふほみめもやよらりろわ';
+const TIER1 = 'ぬへむゆを';
+
+// 見出し語の頻度：JMdict のよく使う語 約3万語の読みに出てくる文字を数え
+// （濁音・半濁音・小さい文字は元の文字として数える）、
+// 頻度の平方根に比例させて差を縮め、合計約100枚にしたもの
+const FREQ_DECK = {
+  あ:2, い:4, う:5, え:2, お:2,  か:4, き:3, く:3, け:2, こ:3,
+  さ:2, し:4, す:2, せ:2, そ:2,  た:3, ち:2, つ:3, て:2, と:3,
+  な:2, に:2, ぬ:1, ね:1, の:1,  は:2, ひ:2, ふ:2, へ:1, ほ:2,
+  ま:2, み:2, む:1, め:1, も:1,  や:2, ゆ:3, よ:3,
+  ら:2, り:3, る:2, れ:2, ろ:1,  わ:1, を:1, ん:5,
+};
+
+// 「文字 → 枚数」を決める関数 f から、山札の文字列を作る
+// 例：deckFrom(() => 2) → 'ああ いい うう …'
+const deckFrom = f => [...BASE46].map(c => c.repeat(f(c))).join(' ');
+
+// 設定画面で選べる3種類の配分
+const PRESETS = {
+  freq: { label:'見出し語の頻度（差を縮めたもの）', text: deckFrom(c => FREQ_DECK[c]) },
+  tier: { label:'3段階（感覚で分けたもの）',       text: deckFrom(c => TIER3.includes(c) ? 3 : TIER2.includes(c) ? 2 : 1) },
+  flat: { label:'均等（全部2枚ずつ）',             text: deckFrom(() => 2) },
+};
+const DEFAULT_DECK = PRESETS.freq.text;
+
+// 山札の文字列がどのプリセットと同じかを調べる（手で編集していたら 'custom'）
+const presetOf = text =>
+  Object.keys(PRESETS).find(k => PRESETS[k].text.replace(/\s/g,'') === text.replace(/\s/g,'')) || 'custom';
+
+/* ============================================================
+    [3] 点数表
+    ・親：本物なら「点数 × 疑った人数」、偽物なら「点数 × 信じた人数」
+    ・当てた人：枚数そのまま
+    設定の「点数」で3種類から選べる：
+      fib    … 本物も偽物も 2,4,7,12,20,33…（初期値）
+      v3     … 本物は 2,4,7,12…、偽物は1段下の 1,2,4,7…
+      linear … 本物も偽物も 枚数そのまま（2,3,4,5…）
+============================================================ */
+// 単語に使う最低枚数（設定の「最低枚数」。★を使う場合は★も含めて数える）
+const minCards = () => S.settings.minCards || 3;
+
+// 「前の2つの差を足していく」点数（1,2,4,7,12,20,33…）。n はカードの枚数。
+// 1つ前と2つ前を足して +1 すると次の数になる（例：4+7+1=12）
+function fibPts(n){
+  if (n <= 0) return 0;
+  if (n === 1) return 1;
+  let a = 1, b = 2;                 // a = 1枚の点、b = 2枚の点
+  for (let i = 3; i <= n; i++) [a, b] = [b, a + b + 1];
+  return b;
+}
+const scoreMode = () => S.settings.scoreMode || 'fib';
+// 本物のときの「1人あたり」の点数
+function realPts(n){ return scoreMode() === 'linear' ? n : fibPts(n); }
+// 偽物のときの「1人あたり」の点数
+function fakePts(n){
+  const m = scoreMode();
+  if (m === 'linear') return n;
+  if (m === 'v3')     return fibPts(n - 1);  // 1枚少ない本物と同じ点
+  return fibPts(n);
+}
+// 成立ボーナス：本物が辞書で確認できたら、投票に関係なく親がもらう点。
+// 設定の「成立ボーナス」で3種類から選べる：
+//   count … 枚数分（初期値）／ table … 本物の点数表の分 ／ none … なし
+const bonusMode = () => S.settings.realBonus || 'count';
+function bonusPts(n){
+  const m = bonusMode();
+  if (m === 'none')  return 0;
+  if (m === 'table') return realPts(n);
+  return n;
+}
+
+// 今のターンの得点を計算する（まだ S には反映しない）。
+// 戻り値：
+//   truth  … 'real'      本物（本物と宣言し、辞書に綴りと意味がある。意味の判定を省略する設定なら綴りだけ）
+//            'fake'      偽物（偽物と宣言し、辞書に綴りがない）
+//            'violation' 宣言違反（本物と宣言したのに、辞書に綴りか意味がない）
+//            'exists'    実在（偽物と宣言したのに、辞書に綴りがある。意味は問わない）
+//   N      … 使った枚数
+//   unit   … 親の1人あたりの点数
+//   bonus  … 親の成立ボーナス（本物のときだけ）
+//   d      … 各プレイヤーの増減（配列。d[0] がプレイヤー1）
+//   wrong  … 予想を外した人数
+//   fooled … 親がだませた人数（＝ wrong。ただし宣言違反と実在は親の手柄にならないので 0）
+//
+// r.dict の意味：本物と宣言 → 綴りと意味が辞書と一致したか ／ 偽物と宣言 → 綴りが辞書にあったか
+
+// 正しい投票は何か（本物・実在なら「ある」、偽物・宣言違反なら「ない」）。
+// 「予想を外した」「見抜けた」の判定はすべてこれを使う。
+const rightVote = truth => (truth === 'real' || truth === 'exists') ? 'yes' : 'no';
+// 親が減点されるか（宣言違反と実在）
+const isPenalty = truth => truth === 'violation' || truth === 'exists';
+
+function computeResult(){
+  const r = R(), N = cardCount(), vs = voters(), p = parentIdx();
+  const d = Array(P()).fill(0);
+  const yes = vs.filter(v => r.votes[v] === 'yes');  // 「ある」と答えた人
+  const no  = vs.filter(v => r.votes[v] === 'no');   // 「ない」と答えた人
+
+  let truth, unit = 0, bonus = 0;
+  if (r.declare === 'fake') truth = r.dict ? 'exists' : 'fake';
+  else truth = r.dict ? 'real' : 'violation';
+
+  if (truth === 'real'){            // 本物：疑った人の数だけ親に点＋成立ボーナス。信じた人は枚数分
+    unit = realPts(N);
+    bonus = bonusPts(N);
+    d[p] += unit * no.length + bonus;
+    yes.forEach(v => d[v] += N);
+  } else if (truth === 'fake'){     // 偽物：信じた人の数だけ親に点。見抜いた人は枚数分
+    unit = fakePts(N);
+    d[p] += unit * yes.length;
+    no.forEach(v => d[v] += N);
+  } else {                          // 宣言違反・実在：親は減点。正しく答えた人は枚数分
+    d[p] -= N * S.settings.penalty;
+    vs.filter(v => r.votes[v] === rightVote(truth)).forEach(v => d[v] += N);
+  }
+  const wrong  = vs.filter(v => r.votes[v] !== rightVote(truth)).length;
+  const fooled = isPenalty(truth) ? 0 : wrong;
+  return { truth, N, unit, bonus, d, wrong, fooled };
+}
+
+// 右の欄の「早見表」を作る。hl の枚数の列を色付けする。
+function ptsTableHTML(hl){
+  const ns = [];
+  for (let n = minCards(); n <= minCards() + 6; n++) ns.push(n);  // 最低枚数から7列
+  const cell = (n, v) => `<td style="text-align:center${n === hl ? ';background:#fff1e8;font-weight:bold' : ''}">${v}</td>`;
+  return `<table class="small">
+    <tr><th>枚数</th>${ns.map(n => cell(n, n)).join('')}</tr>
+    <tr><th>本物</th>${ns.map(n => cell(n, realPts(n))).join('')}</tr>
+    <tr><th>偽物</th>${ns.map(n => cell(n, fakePts(n))).join('')}</tr></table>`;
+}
+
+/* ============================================================
+    [4] ゲームの状態 S と保存
+    S の中身：
+      settings … 設定画面の内容（names, cycles, 各秒数, deckMode, voteMode, penalty, deckText, scoreMode）
+      phase    … 今の画面：'setup' → 'draw' → 'arrange' → 'explain' → 'question' → 'vote' → 'reveal' →（次のターン）… → 'end'
+      players  … [{ name, score, discards(残りの捨て札権) }, …]
+      deck     … 山札（[{ id, ch }, …]。末尾から引く）
+      pile     … 捨て札（山札が尽きたら混ぜて山札に戻す）
+      turn     … 何ターン目か（0から）。親は turn をプレイヤー数で割った余り
+      round    … 今のターンの情報（newRound() を参照）
+      timer    … 動いているタイマー（なければ null）
+      log      … 終わったターンの記録（履歴と振り返りに使う）
+============================================================ */
+const KEY = 'konotango-v1';  // ブラウザに保存するときの名前
+
+function defaultSettings(){
+  return {
+    names: ['プレイヤー1','プレイヤー2','プレイヤー3','プレイヤー4'],
+    cycles: 2,                       // 周回数（＝捨て札権の回数）
+    tDraw: 60, tArrange: 60, tExplain: 60,  // 各フェーズの秒数
+    noLimit: false,                  // true：時間制限なし（タイマーを使わない）
+    deckMode: 'app',                 // 'app'：アプリの山札 ／ 'physical'：実物のカード
+    voteMode: 'secret',              // 'secret'：1人ずつ秘密投票 ／ 'open'：まとめて入力
+    penalty: 1,                      // 宣言違反・実在のときの減点倍率
+    deckText: DEFAULT_DECK,          // 山札の中身
+    scoreMode: 'fib',                // 点数表（[3] を参照）
+    realBonus: 'count',              // 成立ボーナス（[3] を参照）
+    minCards: 3,                     // 単語の最低枚数（★を含む）
+    wild: 'on',                      // ★（ワイルドカード）を毎ターン親に1枚配るか
+    meaningCheck: true,              // 本物の判定で意味も確かめるか（false：綴りが辞書にあれば本物）
+    saForm: true,                    // 「形容詞・形容動詞＋さ」（卑しさ・静かさ）を見出し語がなくても本物と認めるか
+    dictKinds: { p:true, a:true, d:true, s:true },  // 辞書で本物と認める語の種類（[ここ] は dictLookup を参照）
+  };
+}
+function newState(settings){
+  return { settings: settings || defaultSettings(), phase:'setup',
+            players:[], deck:[], pile:[], turn:0, round:null, timer:null, log:[] };
+}
+
+// 起動時：保存されている状態があれば読み込む
+let S;
+try { S = JSON.parse(localStorage.getItem(KEY)); } catch(e) { S = null; }
+if (!S || !S.settings) S = newState();
+// タイマーが動いている途中で閉じた場合は、一時停止した状態で再開する
+if (S.timer && S.timer.running){
+  S.timer.remaining = Math.max(0, (S.timer.endAt - Date.now()) / 1000);
+  S.timer.running = false;
+}
+function save(){ try { localStorage.setItem(KEY, JSON.stringify(S)); } catch(e) {} }
+
+/* ============================================================
+    [5] 小さな道具
+============================================================ */
+// 名前などを画面に出すとき、< や & をそのまま表示できるように変換する
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// 配列をランダムに並べ替える
+function shuffle(a){
+  for (let i = a.length - 1; i > 0; i--){
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+const P         = () => S.players.length;                // プレイヤー数
+const parentIdx = () => S.turn % P();                    // 今の親の番号（0から）
+const cycleNo   = () => Math.floor(S.turn / P()) + 1;    // 今が何周目か（1から）
+const R         = () => S.round;                         // 今のターンの情報
+// 投票する人（親以外）を、親の次の人から順に並べて返す
+const voters = () => {
+  const list = [];
+  for (let k = 1; k < P(); k++) list.push((parentIdx() + k) % P());
+  return list;
+};
+
+/* ============================================================
+    [6] タイマー
+    S.timer = { remaining(残り秒), running(動いているか), endAt(終わる時刻), expired(時間切れか),
+                unlimited(時間制限なしか) }
+    0.1秒ごとに残り時間を表示し直し、0になったら onExpire() を呼ぶ。
+============================================================ */
+function startTimer(sec){
+  S.timer = S.settings.noLimit
+    ? { remaining:0, running:false, endAt:0, expired:false, unlimited:true }   // 設定で「制限なし」
+    : { remaining:sec, running:true, endAt:Date.now() + sec*1000, expired:false };
+}
+// このフェーズだけ時間制限をなくす（タイマーを止めて「制限なし」と表示）
+function unlimitTimer(){
+  const t = S.timer;
+  if (t){ t.running = false; t.expired = false; t.unlimited = true; }
+}
+function timeLeft(){
+  const t = S.timer;
+  if (!t) return null;
+  return t.running ? Math.max(0, (t.endAt - Date.now()) / 1000) : t.remaining;
+}
+function pauseTimer(){
+  const t = S.timer;
+  if (t && t.running){ t.remaining = timeLeft(); t.running = false; }
+}
+function resumeTimer(){
+  const t = S.timer;
+  if (t && !t.running && !t.expired){ t.endAt = Date.now() + t.remaining*1000; t.running = true; }
+}
+// 秒数を「1:05」の形にする
+function fmt(sec){ sec = Math.ceil(sec); return Math.floor(sec/60) + ':' + String(sec%60).padStart(2,'0'); }
+
+// タイマーの表示部分（数字＋一時停止／再開ボタン）
+function timerHTML(){
+  if (!S.timer) return '';
+  if (S.timer.unlimited) return `<div class="row"><span class="timer" id="timer"></span></div>`;
+  const btn = S.timer.expired ? '' :
+    `<button data-act="${S.timer.running ? 'pause' : 'resume'}">${S.timer.running ? '一時停止' : '再開'}</button>`;
+  return `<div class="timerbox"><div class="row"><span class="timer" id="timer"></span>${btn}
+    <button data-act="unlimit" title="このフェーズだけタイマーを止めて、時間制限なしにする">時間制限なし</button></div>
+    <div class="timerbar" id="timerbar"><i></i></div></div>`;
+}
+// 残り時間の数字だけを書き換える（画面全体は作り直さない）
+function paintTimer(){
+  const el = document.getElementById('timer');
+  if (!el || !S.timer) return;
+  if (S.timer.unlimited){ el.textContent = '∞ 制限なし'; el.className = 'timer'; return; }
+  const r = timeLeft();
+  el.textContent = S.timer.expired ? '時間切れ' : fmt(r);
+  el.className = 'timer' + (S.timer.expired ? ' zero' : r <= 10 ? ' low' : '');
+  // 残り時間のバー（そのフェーズの設定秒数に対する割合。見た目だけ）
+  const bar = document.getElementById('timerbar');
+  if (bar){
+    const total = { draw:S.settings.tDraw, arrange:S.settings.tArrange, explain:S.settings.tExplain }[S.phase] || 60;
+    bar.querySelector('i').style.width = (S.timer.expired ? 0 : Math.min(1, Math.max(0, r / total)) * 100) + '%';
+    bar.className = 'timerbar' + (S.timer.expired || r <= 10 ? ' low' : '');
+  }
+}
+
+// 時間切れの音（ピピピッ）
+let actx = null;
+function beep(){
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.25, 0.5].forEach(t => {
+      const o = actx.createOscillator(), g = actx.createGain();
+      o.frequency.value = 880; g.gain.value = .15;
+      o.connect(g); g.connect(actx.destination);
+      o.start(actx.currentTime + t); o.stop(actx.currentTime + t + .15);
+    });
+  } catch(e) {}
+}
+
+// 0.1秒ごとの見回り
+setInterval(() => {
+  const t = S.timer;
+  if (!t) return;
+  if (t.running && timeLeft() <= 0){
+    t.running = false; t.remaining = 0; t.expired = true;
+    beep(); onExpire(); render();
+    return;
+  }
+  paintTimer();
+}, 100);
+
+// 時間切れになったときの処理（フェーズごと）
+function onExpire(){
+  const r = R();
+  if (S.phase === 'draw'){
+    // 引く時間切れ：2枚に足りなければ自動で引き足して、並べる画面へ
+    if (S.settings.deckMode === 'app'){ while (r.hand.length < minCards() && drawOne()); }
+    toArrange();
+  } else if (S.phase === 'arrange'){
+    // 並べる時間切れ：残りの手札を単語の末尾に付けて確定。宣言済みなら説明へ
+    if (S.settings.deckMode === 'app'){
+      r.word.push(...r.hand.map(c => ({ id:c.id, base:c.ch, v:0, wild:!!c.wild, wch:'' })));
+      r.hand = [];
+      // 母音が合わない「ー」は、元の母音に戻して確定する（戻すと後ろの「ー」が合わなくなることもあるので、なくなるまで繰り返す）
+      let bad;
+      while ((bad = longErrors()).length) r.word.forEach(t => { if (bad.includes(t.id)) t.v = 0; });
+    }
+    r.locked = true;
+    // 宣言済みで、★の文字も決まっていれば説明へ（まだなら、決めるまで待つ）
+    if (r.declare && wildReady()) toExplain();
+  }
+  // 説明の時間切れは、音と表示だけで自動では進まない
+}
+
+/* ============================================================
+    [7] ゲームの進行
+============================================================ */
+// 「ゲーム開始」：プレイヤーと山札を用意して最初のターンへ
+function startGame(){
+  const st = S.settings;
+  S.players = st.names.map(n => ({ name:n, score:0, discards:st.cycles }));
+  // 山札の文字列を1文字ずつカードにする。id はカードを見分けるための番号
+  S.deck = shuffle([...st.deckText.replace(/\s/g,'')].map((ch, i) => ({ id:i, ch })));
+  S.pile = []; S.turn = 0; S.log = [];
+  newRound();
+}
+
+// 新しいターンを始める。S.round の中身：
+//   hand     … 引いたがまだ並べていないカード [{ id, ch }]
+//   word     … 並べたカード [{ id, base(元の文字), v(variants の何番目か) }]
+//   declare  … 親の宣言 'real' / 'fake' / null
+//   locked   … 並べる時間切れで、並びが確定したか
+//   physWord … 実物カードモードで入力した単語
+//   physUsed … 実物カードモードで、このターンに使った捨て札権
+//   asked    … 質問を済ませた人の番号
+//   votes    … 投票 { プレイヤー番号: 'yes' / 'no' }
+//   vstep    … 秘密投票で何人目まで終わったか
+//   vopen    … 秘密投票で、投票ボタンを表示中か（false なら「〇〇さんの番」画面）
+//   dict     … 辞書の判定 true / false / null(まだ)
+function newRound(){
+  // アプリの山札を使い、★ありの設定なら、手札は★1枚から始まる
+  const hand = (wildOn() && S.settings.deckMode === 'app') ? [{ id:-1, ch:WILD, wild:true }] : [];
+  S.round = { hand, word:[], declare:null, locked:false, physWord:'', physUsed:0,
+              asked:[], votes:{}, vstep:0, vopen:false, dict:null };
+  S.timer = null;
+  S.phase = 'draw';
+}
+
+// 山札から1枚引く。山札が空なら捨て札を混ぜて山札に戻す。引けなければ false
+function drawOne(){
+  if (S.deck.length === 0){
+    if (S.pile.length === 0) return false;
+    S.deck = shuffle(S.pile);
+    S.pile = [];
+  }
+  R().hand.push(S.deck.pop());
+  return true;
+}
+
+function toArrange(){ S.phase = 'arrange'; startTimer(S.settings.tArrange); }  // 並べる時間はすぐ始まる
+function toExplain(){ S.phase = 'explain'; S.timer = null; }                   // 説明は「説明スタート」で始まる
+
+// 今の単語を文字列で返す（濁点などの切り替えも反映）
+function wordStr(){
+  const r = R();
+  if (S.settings.deckMode === 'physical') return r.physWord.trim();
+  return r.word.map(tileChar).join('');
+}
+// 今の単語に使ったカードの枚数
+function cardCount(){
+  return S.settings.deckMode === 'physical' ? [...R().physWord.trim()].length : R().word.length;
+}
+
+// 公開画面の「次のターンへ」：得点を反映し、記録を残して次へ
+function applyAndNext(){
+  const res = computeResult(), r = R();
+  res.d.forEach((x, i) => S.players[i].score += x);
+
+  // 記録（右の「履歴」と終了画面の「振り返り」で使う）
+  S.log.push({
+    turn: S.turn + 1, cycle: cycleNo(),
+    p: parentIdx(), parent: S.players[parentIdx()].name,
+    word: wordStr(), N: res.N, declare: r.declare, truth: res.truth, d: res.d,
+    wildPos: r.word.findIndex(t => t.wild),  // ★を使った位置（0から。なければ -1）
+    votes: { ...r.votes },
+    nv: voters().length,  // 投票した人数
+    wrong: res.wrong,     // 予想を外した人数
+  });
+
+  // 使ったカードは捨て札へ
+  // （★は山札のカードではないので戻さない）
+  if (S.settings.deckMode === 'app') S.pile.push(...r.word.filter(t => !t.wild).map(t => ({ id:t.id, ch:t.base })));
+
+  S.turn++;
+  if (S.turn >= P() * S.settings.cycles){ S.phase = 'end'; S.timer = null; }  // 全員が周回数ぶん親をやったら終了
+  else newRound();
+}
+
+/* ============================================================
+    [8] 設定画面の読み取り
+    画面の入力欄の値を S.settings に書き写す。
+    （プレイヤー追加などで画面を作り直す前に呼ばないと、入力中の名前が消える）
+============================================================ */
+function readSetup(){
+  const st = S.settings;
+  const g = id => document.getElementById(id);
+
+  const names = [...document.querySelectorAll('[data-name]')].map(i => i.value.trim());
+  if (names.length) st.names = names;
+
+  // 数字の欄を読む。空や範囲外のときは min〜max に収める
+  const num = (id, min, max, def) => {
+    const el = g(id);
+    if (!el) return def;
+    const v = parseInt(el.value, 10);
+    return isNaN(v) ? def : Math.min(max, Math.max(min, v));
+  };
+  st.cycles   = num('cycles',   1, 10,  st.cycles);
+  st.tDraw    = num('tDraw',    5, 600, st.tDraw);
+  st.tArrange = num('tArrange', 5, 600, st.tArrange);
+  st.tExplain = num('tExplain', 5, 600, st.tExplain);
+  st.penalty  = num('penalty',  0, 5,   st.penalty);
+
+  if (g('deckMode'))  st.deckMode  = g('deckMode').value;
+  if (g('voteMode'))  st.voteMode  = g('voteMode').value;
+  if (g('scoreMode')) st.scoreMode = g('scoreMode').value;
+  if (g('realBonus')) st.realBonus = g('realBonus').value;
+  if (g('minCards'))  st.minCards  = +g('minCards').value;
+  if (g('wild'))      st.wild      = g('wild').value;
+  if (g('noLimit'))   st.noLimit   = g('noLimit').checked;
+  if (g('meaningCheck')) st.meaningCheck = g('meaningCheck').value === 'on';
+  if (g('saForm'))       st.saForm       = g('saForm').value === 'on';
+  if (g('dk_p')) st.dictKinds = Object.fromEntries(Object.keys(KIND_LABEL).map(k => [k, g('dk_' + k).checked]));
+  if (g('deckText'))  st.deckText  = g('deckText').value;
+}
+
+// 山札の配分を選び直したら、山札の中身をそのプリセットに入れ替える
+document.addEventListener('change', e => {
+  // ② 並べる：★の文字を選んだ（時間切れ後に選んだ場合は、宣言済みなら説明へ）
+  if (e.target.classList.contains('wildSel') && S.phase === 'arrange'){
+    const t = R().word.find(t => t.id === +e.target.dataset.id);
+    if (t) t.wch = e.target.value;
+    if (R().locked && R().declare && wildReady()) toExplain();
+    render();
+    return;
+  }
+  if (e.target.id === 'deckPreset' && PRESETS[e.target.value]){
+    readSetup();
+    S.settings.deckText = PRESETS[e.target.value].text;
+    render();
+  }
+});
+
+/* ============================================================
+    [9] 操作
+    data-act="〇〇" の付いたボタンが押されると act('〇〇', ボタンのdata) が呼ばれる。
+    ds.id … カードの id、ds.i … プレイヤー番号、ds.v … 値（'real' / 'yes' など）
+    最後に render() で画面を作り直す（途中で return した場合は作り直さない）。
+============================================================ */
+function act(a, ds){
+  const r = R();
+  switch (a){
+    // ----- 上の帯 -----
+    case 'showRules':
+      document.getElementById('rulesPts').innerHTML = ptsTableHTML(0);  // 今の設定の点数表
+      document.getElementById('rulesDlg').showModal();
+      return;
+    case 'closeRules': document.getElementById('rulesDlg').close(); return;
+    case 'abort':
+      if (S.phase === 'setup' || confirm('ゲームを中断して設定画面に戻りますか？（得点は消えます）')) S = newState(S.settings);
+      break;
+
+    // ----- 設定画面 -----
+    case 'addPlayer':
+      readSetup();
+      if (S.settings.names.length < 6) S.settings.names.push('プレイヤー' + (S.settings.names.length + 1));
+      break;
+    case 'delPlayer':
+      readSetup();
+      if (S.settings.names.length > 3) S.settings.names.splice(+ds.i, 1);
+      break;
+    case 'movePlayer': {  // ▲▼：入力済みの名前ごと、隣の人と順番を入れ替える
+      readSetup();
+      const names = S.settings.names, i = +ds.i, j = i + (+ds.d);
+      if (j >= 0 && j < names.length) [names[i], names[j]] = [names[j], names[i]];
+      break;
+    }
+    case 'start': {
+      readSetup();
+      const st = S.settings;
+      if (st.names.some(n => !n))                    { alert('名前が空のプレイヤーがいます'); return; }
+      if (new Set(st.names).size !== st.names.length){ alert('同じ名前のプレイヤーがいます'); return; }
+      if (st.deckMode === 'app' && st.deckText.replace(/\s/g,'').length < 10){ alert('デッキの枚数が少なすぎます'); return; }
+      startGame();
+      break;
+    }
+
+    // ----- タイマー -----
+    case 'pause':  pauseTimer();  break;
+    case 'resume': resumeTimer(); break;
+    case 'unlimit': unlimitTimer(); break;
+
+    // ----- ① 引く -----
+    case 'startDraw': startTimer(S.settings.tDraw); break;
+    case 'draw':
+      if (!S.timer) startTimer(S.settings.tDraw);  // 最初の1枚でタイマーも始まる
+      if (!drawOne()) alert('山札も捨て札も空です');
+      break;
+    case 'discard': {  // 捨て札権を使って手札を1枚捨てる（① と ② の両方で使える）
+      const pl = S.players[parentIdx()];
+      if (pl.discards <= 0) return;
+      if (S.phase === 'arrange' && r.hand.length + r.word.length <= minCards()){ alert(`単語は最低${minCards()}枚必要です`); return; }
+      const i = r.hand.findIndex(c => c.id === +ds.id);
+      if (i < 0 || r.hand[i].wild) return;  // ★は捨てられない
+      S.pile.push(r.hand.splice(i, 1)[0]);
+      pl.discards--;
+      break;
+    }
+    case 'physDiscard': {  // 実物カードモード：捨て札権を1回使った記録
+      const pl = S.players[parentIdx()];
+      if (pl.discards > 0){ pl.discards--; r.physUsed++; }
+      break;
+    }
+    case 'physUndo':  // 実物カードモード：捨て札権の記録を1回取り消す
+      if (r.physUsed > 0){ r.physUsed--; S.players[parentIdx()].discards++; }
+      break;
+    case 'stopDraw':
+      if (S.settings.deckMode === 'app' && r.hand.length < minCards()){ alert(`最低${minCards()}枚は引いてください`); return; }
+      toArrange();
+      break;
+
+    // ----- ② 並べる -----
+    case 'place': {  // 手札 → 単語の末尾
+      const i = r.hand.findIndex(c => c.id === +ds.id);
+      if (i >= 0 && !r.locked){
+        const c = r.hand.splice(i, 1)[0];
+        r.word.push({ id:c.id, base:c.ch, v:0, wild:!!c.wild, wch:'' });
+      }
+      break;
+    }
+    case 'unplace': {  // 単語 → 手札に戻す
+      const i = r.word.findIndex(t => t.id === +ds.id);
+      if (i >= 0 && !r.locked){
+        const t = r.word.splice(i, 1)[0];
+        r.hand.push(t.wild ? { id:t.id, ch:WILD, wild:true } : { id:t.id, ch:t.base });
+      }
+      break;
+    }
+    case 'variant': {  // 「゛」ボタン：濁点・半濁点・小さい文字を順に切り替え
+      const t = r.word.find(t => t.id === +ds.id);
+      if (t && !r.locked) t.v = (t.v + 1) % variants(t.base).length;
+      break;
+    }
+    case 'moveL': case 'moveR': {  // ◀▶：隣のカードと入れ替え
+      if (r.locked) break;
+      const i = r.word.findIndex(t => t.id === +ds.id);
+      const j = a === 'moveL' ? i - 1 : i + 1;
+      if (i >= 0 && j >= 0 && j < r.word.length) [r.word[i], r.word[j]] = [r.word[j], r.word[i]];
+      break;
+    }
+    case 'declare':  // 本物／偽物の宣言（時間切れ後に宣言したら、★の文字も決まっていればそのまま説明へ）
+      r.declare = ds.v;
+      if (r.locked && wildReady()) toExplain();
+      break;
+    case 'confirmWord':  // 「この単語で決定」（実物カードモードの単語は、入力するたびに r.physWord に入っている）
+      if (cardCount() < minCards()){ alert(`単語は最低${minCards()}枚（${minCards()}文字）必要です`); return; }
+      if (!wildReady()){ alert('★を何の文字にするか選んでください'); return; }
+      if (S.settings.deckMode === 'app' && longErrors().length){ alert('赤いカードの「ー」は、直前の文字と母音が合っていません'); return; }
+      if (!r.declare){ alert('本物か偽物かを宣言してください'); return; }
+      toExplain();
+      break;
+
+    // ----- ③ 説明・④ 質問 -----
+    case 'startExplain': startTimer(S.settings.tExplain); break;
+    case 'toQuestion':   S.phase = 'question'; S.timer = null; break;
+    case 'asked': {  // 質問済みの印を付ける／外す
+      const i = +ds.i, k = r.asked.indexOf(i);
+      if (k >= 0) r.asked.splice(k, 1); else r.asked.push(i);
+      break;
+    }
+
+    // ----- ⑤ 投票 -----
+    case 'toVote':   S.phase = 'vote'; r.vstep = 0; r.vopen = false; r.votes = {}; break;
+    case 'openVote': r.vopen = true; break;  // 秘密投票：「〇〇です。投票する」
+    case 'vote':
+      if (S.settings.voteMode === 'secret'){
+        // 秘密投票：今の人の票を記録して次の人へ。全員終わったら公開へ
+        r.votes[voters()[r.vstep]] = ds.v;
+        r.vstep++;
+        r.vopen = false;
+        if (r.vstep >= voters().length) S.phase = 'reveal';
+      } else {
+        // まとめて入力：押した人の票を記録（押し直せば変更できる）
+        r.votes[+ds.i] = ds.v;
+      }
+      break;
+    case 'toReveal':
+      if (voters().every(v => r.votes[v])) S.phase = 'reveal';
+      break;
+
+    // ----- ⑥ 公開 -----
+    case 'dict':     r.dict = ds.v === 'yes'; break;  // 辞書に載っていたか
+    case 'redoDict': r.dict = null; break;
+    case 'next':     applyAndNext(); break;
+
+    // ----- 終了画面 -----
+    case 'again': { const st = S.settings; S = newState(st); startGame(); break; }
+    case 'toSetup': S = newState(S.settings); break;
+  }
+  render();
+}
+
+// ボタンが押されたら act() を呼ぶ
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]');
+  if (!b || b.disabled) return;
+  act(b.dataset.act, b.dataset);
+});
+
+// 文字を入力している最中の処理（画面全体は作り直さず、数字だけ更新する）
+document.addEventListener('input', e => {
+  // 設定画面：山札の中身を手で編集したら、枚数と配分の表示を更新
+  if (e.target.id === 'deckText'){
+    document.getElementById('deckSize').textContent = e.target.value.replace(/\s/g,'').length + ' 枚';
+    document.getElementById('deckPreset').value = presetOf(e.target.value);
+  }
+  // 実物カードモード：単語を入力したら、枚数の表示を更新
+  if (e.target.id === 'physWord' && R()){
+    R().physWord = e.target.value;
+    const c = document.getElementById('physCount');
+    if (c) c.textContent = [...e.target.value.trim()].length;
+    save();
+  }
+});
+
+// Space キーで1枚引く（入力欄に文字を打っているときは除く）
+document.addEventListener('keydown', e => {
+  if (e.target.matches('input,textarea')) return;
+  if (e.code === 'Space' && S.phase === 'draw' && S.settings.deckMode === 'app'){
+    e.preventDefault();
+    act('draw', {});
+  }
+});
+
+/* ============================================================
+    [10] 描画
+    render() が S.phase を見て、対応する renderXxx() の HTML を #main に入れる。
+    各 renderXxx() は S を読むだけで、書き換えはしない。
+============================================================ */
+// クリックできるカード
+function tileBtn(ch, act, id, title, wild, bad){
+  return `<button class="tile${wild ? ' wild' : ''}${bad ? ' bad' : ''}" data-act="${act}" data-id="${id}" title="${esc(title || '')}">${esc(ch)}</button>`;
+}
+const sel = cond => cond ? 'selected' : '';  // <option> の選択状態
+
+// フェーズの進み具合（①引く〜⑥公開。終わったものに✓）と見出し。見出しの横に「親：〇〇」を出す
+const PHASES = [['draw','引く'], ['arrange','並べる'], ['explain','説明'], ['question','質問'], ['vote','投票'], ['reveal','公開']];
+function phaseHead(title){
+  const now = PHASES.findIndex(([k]) => k === S.phase);
+  const steps = PHASES.map(([, label], i) =>
+    `<li class="${i < now ? 'done' : i === now ? 'now' : ''}">${i < now ? '✓' : '①②③④⑤⑥'[i]} ${label}</li>`).join('');
+  return `<ol class="steps">${steps}</ol>
+    <div class="phase-head"><h2>${title}</h2><span class="chip parent">親：${esc(S.players[parentIdx()].name)}</span></div>`;
+}
+// 引いたばかりのカードに出てくる動きを付けるための記録（見た目だけ。S には入れない）
+let lastDrawnId = null;
+
+// ---------- 設定画面 ----------
+function renderSetup(){
+  const st = S.settings;
+  const preset = presetOf(st.deckText);
+  return `<div class="panel stack">
+    <h2>ゲーム設定</h2>
+
+    <div class="setup-sec stack">
+      <h3>プレイヤー（3〜6人・上から順に親になる）</h3>
+      ${st.names.map((n, i) => `<div class="row player-row">
+        <span class="num">${i + 1}</span>
+        <input type="text" data-name value="${esc(n)}" maxlength="12">
+        <button data-act="movePlayer" data-i="${i}" data-d="-1" title="上へ（親の順番を早く）" ${i === 0 ? 'disabled' : ''}>▲</button>
+        <button data-act="movePlayer" data-i="${i}" data-d="1" title="下へ（親の順番を遅く）" ${i === st.names.length - 1 ? 'disabled' : ''}>▼</button>
+        <button data-act="delPlayer" data-i="${i}" ${st.names.length <= 3 ? 'disabled' : ''}>削除</button></div>`).join('')}
+      <div><button data-act="addPlayer" ${st.names.length >= 6 ? 'disabled' : ''}>＋ プレイヤーを追加</button></div>
+    </div>
+
+    <div class="setup-sec subpanel">
+      <h3>進行</h3>
+      <div class="grid2">
+        <span>周回数</span><label class="field"><input type="number" id="cycles" min="1" max="10" value="${st.cycles}"> 周（捨て札権も同じ回数）</label>
+        <span>引く時間</span><label class="field"><input type="number" id="tDraw" value="${st.tDraw}"> 秒</label>
+        <span>並べる時間</span><label class="field"><input type="number" id="tArrange" value="${st.tArrange}"> 秒</label>
+        <span>説明する時間</span><label class="field"><input type="number" id="tExplain" value="${st.tExplain}"> 秒</label>
+        <span>時間制限</span><label class="field"><input type="checkbox" id="noLimit" ${st.noLimit ? 'checked' : ''}> なし（全フェーズでタイマーを使わない）</label>
+        <span>投票方法</span><select id="voteMode">
+          <option value="secret" ${sel(st.voteMode === 'secret')}>1人ずつ画面で秘密投票</option>
+          <option value="open" ${sel(st.voteMode === 'open')}>一斉に口頭で出して、まとめて入力</option></select>
+      </div>
+    </div>
+
+    <div class="setup-sec subpanel">
+      <h3>カード</h3>
+      <div class="grid2">
+        <span>カード</span><select id="deckMode">
+          <option value="app" ${sel(st.deckMode === 'app')}>アプリの山札を使う</option>
+          <option value="physical" ${sel(st.deckMode === 'physical')}>実物のカード（文字ぴったん等）を使う</option></select>
+        <span>ワイルドカード</span><select id="wild">
+          <option value="on" ${sel(wildOn())}>親に毎ターン★を1枚配る</option>
+          <option value="off" ${sel(!wildOn())}>なし</option></select>
+        <span>最低枚数</span><select id="minCards">
+          <option value="3" ${sel(minCards() === 3)}>3枚（★を含む）</option>
+          <option value="2" ${sel(minCards() === 2)}>2枚（★を含む）</option></select>
+      </div>
+    </div>
+
+    <div class="setup-sec subpanel">
+      <h3>得点</h3>
+      <div class="grid2">
+        <span>点数</span><select id="scoreMode">
+          <option value="fib" ${sel(scoreMode() === 'fib')}>本物も偽物も加速（2,4,7,12,20…）</option>
+          <option value="v3" ${sel(scoreMode() === 'v3')}>本物は加速、偽物は1段下（1,2,4,7,12…）</option>
+          <option value="linear" ${sel(scoreMode() === 'linear')}>本物も偽物も枚数そのまま（v2）</option></select>
+        <span>成立ボーナス</span><select id="realBonus">
+          <option value="count" ${sel(bonusMode() === 'count')}>本物が成立したら親も枚数分もらう</option>
+          <option value="table" ${sel(bonusMode() === 'table')}>本物が成立したら親も点数表の分もらう</option>
+          <option value="none" ${sel(bonusMode() === 'none')}>なし</option></select>
+        <span>宣言違反の減点</span><label class="field">−枚数 × <input type="number" id="penalty" min="0" max="5" value="${st.penalty}">（偽物と言って実在した場合も同じ）</label>
+      </div>
+    </div>
+
+    <div class="setup-sec subpanel">
+      <h3>辞書の判定</h3>
+      <div class="grid2">
+        <span>意味の判定</span><select id="meaningCheck">
+          <option value="on" ${sel(meaningOn())}>する（本物は意味も辞書と合っている必要がある）</option>
+          <option value="off" ${sel(!meaningOn())}>しない（綴りが辞書にあれば本物）</option></select>
+        <span>形容詞＋さ</span><select id="saForm">
+          <option value="on" ${sel(saOn())}>認める（高い→高さ、静か→静かさ。もとの語が辞書にあれば本物）</option>
+          <option value="off" ${sel(!saOn())}>認めない（「さ」の形が見出し語にあるときだけ）</option></select>
+        <span>辞書で認める語</span><span class="field">${Object.entries(KIND_LABEL).map(([k, l]) =>
+          `<label><input type="checkbox" id="dk_${k}" ${kindOn(k) ? 'checked' : ''}> ${l}</label>`).join(' ')}</span>
+      </div>
+    </div>
+
+    <div class="setup-sec subpanel stack">
+      <h3>山札の配分（アプリの山札を使う場合）</h3>
+      <div class="row"><select id="deckPreset">
+        ${Object.keys(PRESETS).map(k => `<option value="${k}" ${sel(preset === k)}>${PRESETS[k].label}</option>`).join('')}
+        <option value="custom" ${sel(preset === 'custom')} disabled>カスタム（下の欄を編集中）</option>
+      </select><span class="muted" id="deckSize">${st.deckText.replace(/\s/g,'').length} 枚</span></div>
+      <details><summary>山札の中身を見る・編集する</summary>
+        <p class="muted small">1文字＝カード1枚。空白と改行は無視されます。濁点・半濁点・小さい文字は並べるときに付けられるので、清音だけで構いません。</p>
+        <textarea id="deckText">${esc(st.deckText)}</textarea>
+      </details>
+      <p class="muted small">「見出し語の頻度」は JMdict（© EDRDG、CC BY-SA 4.0）のよく使う語 約3万語の読みから集計しました。小さい文字は元の文字として数えているので、「ゅ・ょ」が多い分「ゆ・よ」が多めです。</p>
+    </div>
+
+    <div class="row"><button class="primary big" data-act="start">ゲーム開始 →</button></div>
+  </div>`;
+}
+
+// ---------- ① 引く ----------
+function renderDraw(){
+  const r = R(), pl = S.players[parentIdx()], app = S.settings.deckMode === 'app';
+  let body;
+  if (app){
+    const n = r.hand.length;
+    // 最後に引いたカード（★以外）が新しければ、出てくる動きを付ける
+    const last = r.hand[n - 1];
+    const fresh = last && !last.wild && last.id !== lastDrawnId ? last.id : null;
+    lastDrawnId = last ? last.id : null;
+    const bonusInfo = bonusPts(n) ? `＋成立${bonusPts(n)}点` : '';
+    const ptsInfo = n >= minCards() ? `：本物なら1人につき${realPts(n)}点${bonusInfo}、偽物なら${fakePts(n)}点` : `：最低${minCards()}枚`;
+    body = `<div class="row">
+        <button class="primary big" data-act="draw" ${S.deck.length + S.pile.length === 0 ? 'disabled' : ''}>1枚引く（Space）</button>
+        <button class="big" data-act="stopDraw" ${n < minCards() ? 'disabled' : ''}>ここで止める →</button>
+        <span class="muted">山札 ${S.deck.length}枚 ／ 捨て札 ${S.pile.length}枚</span></div>
+      <h3>引いたカード <span class="muted small">（${n}枚${ptsInfo}）</span></h3>
+      <div class="tiles">${r.hand.map(c => `<div class="tilebox"><div class="tile${c.wild ? ' wild' : ''}${c.id === fresh ? ' fresh' : ''}">${esc(c.ch)}</div>
+        ${c.wild ? '<span class="mini muted">何にでもなる</span>'
+          : `<button class="mini" data-act="discard" data-id="${c.id}" ${pl.discards <= 0 ? 'disabled' : ''}>捨てる</button>`}</div>`).join('')
+        || '<span class="muted">まだ引いていません</span>'}</div>
+      <p class="muted small">捨て札権：残り ${pl.discards} 回（ゲーム全体）。捨てたカードは得点に数えません。${wildOn() ? '★も1枚として数えます。' : ''}</p>`;
+  } else {
+    // 実物カードモード：引くのは実物で行い、アプリは捨て札権の記録だけ
+    body = `<p>実物の山札から1枚ずつ引いてください。</p>
+      <div class="row">
+        <button data-act="physDiscard" ${pl.discards <= 0 ? 'disabled' : ''}>捨て札権を1回使う</button>
+        <button data-act="physUndo" ${r.physUsed <= 0 ? 'disabled' : ''}>取り消し</button>
+        <span class="muted">このターン使用 ${r.physUsed} 回 ／ 残り ${pl.discards} 回</span></div>
+      <div class="row"><button class="primary big" data-act="stopDraw">引き終わった →</button></div>`;
+  }
+  const timerPart = S.timer ? timerHTML()
+    : `<div class="row"><button class="primary big" data-act="startDraw">タイマー開始</button><span class="muted">（最初の1枚を引いても開始します）</span></div>`;
+  return `<div class="panel stack">
+    ${phaseHead('引く')}
+    ${timerPart}
+    ${body}</div>`;
+}
+
+// ---------- ② 並べる ----------
+function renderArrange(){
+  const r = R(), pl = S.players[parentIdx()], app = S.settings.deckMode === 'app';
+  let body;
+  if (app){
+    // 並べた単語：カード＋その下に ◀ ゛ ▶ ボタン（★は「゛」の代わりに文字を選ぶ欄）
+    const bad = longErrors();  // 母音が合っていない「ー」（赤く表示する）
+    const wordTiles = r.word.map((t, i) => {
+      const vs = variants(t.base);
+      const middle = t.wild
+        // ★の文字は時間切れ後でも選べる（選ばないと先に進めないため）
+        ? `<select class="wildSel mini" data-id="${t.id}"><option value="">文字…</option>
+            ${wildChoices().map(ch => `<option ${sel(t.wch === ch)}>${ch}</option>`).join('')}</select>`
+        : `<button class="mini" data-act="variant" data-id="${t.id}" ${vs.length < 2 || r.locked ? 'disabled' : ''}>゛</button>`;
+      // 「◀ カード ▶」を横に並べ、その下に「゛」（★なら文字の選択欄）
+      return `<div class="tilebox">
+          <div class="tilerow">
+            <button class="arrow" data-act="moveL" data-id="${t.id}" title="左へ" ${i === 0 || r.locked ? 'disabled' : ''}>◀</button>
+            ${tileBtn(tileChar(t), 'unplace', t.id, bad.includes(t.id) ? `「${t.base}」のカードは、直前が「${t.base}」の段の文字のときだけ「ー」にできます` : '手札に戻す', t.wild, bad.includes(t.id))}
+            <button class="arrow" data-act="moveR" data-id="${t.id}" title="右へ" ${i === r.word.length - 1 || r.locked ? 'disabled' : ''}>▶</button>
+          </div>
+          ${middle}</div>`;
+    }).join('');
+    // 手札：カード＋その下に「捨てる」ボタン（最低枚数を割る捨て方と、★を捨てることはできない）
+    const cantDiscard = pl.discards <= 0 || r.locked || r.hand.length + r.word.length <= minCards();
+    const handTiles = r.hand.map(c => `<div class="tilebox">${tileBtn(c.ch, 'place', c.id, '', c.wild)}
+        ${c.wild ? '<span class="mini muted">何にでもなる</span>'
+          : `<button class="mini" data-act="discard" data-id="${c.id}" ${cantDiscard ? 'disabled' : ''}>捨てる</button>`}</div>`).join('');
+    body = `<h3>単語</h3>
+      <p class="hint">カードを押すと手札に戻る ・ ◀▶で並べ替え ・「゛」で濁点や小さい文字（母音は伸ばし棒「ー」にも）${wildOn() ? ' ・ ★は下の欄で文字を選ぶ' : ''}</p>
+      <div class="tiles word" style="--n:${Math.max(1, r.word.length)}">${wordTiles || '<span class="muted">下の手札をクリックして並べてください</span>'}</div>
+      ${bad.length ? `<div class="warnbox">赤いカードの「ー」は使えません。母音のカードは、<b>直前の文字と同じ母音</b>のときだけ「ー」にできます（例：「こ」の後なら「お」）。</div>` : ''}
+      <h3>手札</h3>
+      <p class="hint">カードを押すと単語の最後に追加</p>
+      <div class="tiles">${handTiles || '<span class="muted">全部使いました</span>'}</div>
+      <p class="muted small">捨て札権：残り ${pl.discards} 回。手札は全部使う必要があります。</p>`;
+  } else {
+    // 実物カードモード：作った単語を入力する（文字数＝枚数）
+    body = `<h3>作った単語を入力（ひらがな）</h3>
+      <div class="row"><input type="text" id="physWord" value="${esc(r.physWord)}" style="font-size:28px;width:320px" ${r.locked ? 'disabled' : ''}>
+      <span>使った枚数：<b id="physCount">${cardCount()}</b> 枚</span></div>
+      <p class="muted small">入力した文字数を使ったカードの枚数として数えます。${wildOn() ? '★のカードも、使った文字として1文字に数えます。' : ''}
+        「ー」は、直前の文字と同じ母音のカードを使ったときだけ入力してください。</p>`;
+  }
+  // 宣言ボタンは、選んだほうに色が付く（本物＝緑、偽物＝紫）。親以外は画面を見ない前提
+  const declBtn = (v, label) =>
+    `<button data-act="declare" data-v="${v}" class="${r.declare === v ? v + ' on' : ''}">${r.declare === v ? '✓ ' : ''}${label}</button>`;
+  return `<div class="panel stack">
+    ${phaseHead('並べる')}
+    ${timerHTML()}
+    ${r.locked && (!r.declare || !wildReady()) ? `<div class="warnbox">時間切れです。並びはこれで確定しました。${wildReady() ? '' : '★を何の文字にするか選び、'}本物か偽物かを宣言してください。</div>` : ''}
+    ${body}
+    <div class="subpanel declare">
+      <h3>宣言 <span class="muted small">（親以外は画面から目をそらしてください）</span></h3>
+      <div class="row">
+        ${declBtn('real', '本物')}
+        ${declBtn('fake', '偽物')}
+        <span class="muted">${r.declare ? '宣言済み（もう一方を押せば変更できます）' : 'まだ宣言していません'}</span>
+      </div>
+    </div>
+    ${r.locked ? '' : `<div class="row"><button class="primary big" data-act="confirmWord" ${(app && (r.hand.length > 0 || longErrors().length)) || !r.declare ? 'disabled' : ''}>この単語で決定 →</button></div>`}
+  </div>`;
+}
+
+// ---------- ③ 説明 ----------
+function renderExplain(){
+  const pl = S.players[parentIdx()];
+  const timerPart = S.timer ? timerHTML()
+    : `<div class="row"><button class="primary big" data-act="startExplain">説明スタート</button></div>`;
+  return `<div class="panel stack">
+    ${phaseHead('説明')}
+    <div class="bigword">${esc(wordStr())}</div>
+    <p class="center"><span class="chip">${cardCount()} 枚</span></p>
+    ${timerPart}
+    <div class="row"><button class="${S.timer ? 'primary' : ''}" data-act="toQuestion">説明終了 → 質問へ</button></div>
+  </div>`;
+}
+
+// ---------- ④ 質問 ----------
+function renderQuestion(){
+  const r = R();
+  const buttons = voters().map(v => {
+    const done = r.asked.includes(v);
+    return `<button data-act="asked" data-i="${v}" class="${done ? 'on' : ''}">${done ? '✓ ' : ''}${esc(S.players[v].name)}</button>`;
+  }).join('');
+  return `<div class="panel stack">
+    ${phaseHead('質問')}
+    <div class="bigword">${esc(wordStr())}</div>
+    <p>親以外のプレイヤーが1人1回ずつ質問できます。親は嘘をついてもかまいません。</p>
+    <div class="row askers">${buttons}</div>
+    <p class="muted small">質問が終わった人を押して印を付けられます（記録用）。</p>
+    <div class="row"><button class="primary big" data-act="toVote">投票へ →</button></div>
+  </div>`;
+}
+
+// ---------- ⑤ 投票 ----------
+function renderVote(){
+  const r = R(), vs = voters();
+
+  // まとめて入力：全員分の「ある／ない」ボタンを並べる
+  if (S.settings.voteMode === 'open'){
+    return `<div class="panel stack">${phaseHead('投票')}
+      <p class="muted small">まとめて入力：一斉に「ある／ない」を出してから、全員分を押してください。</p>
+      <div class="bigword">${esc(wordStr())}</div>
+      ${vs.map(v => `<div class="vote-row"><span class="name">${esc(S.players[v].name)}</span>
+        <button data-act="vote" data-i="${v}" data-v="yes" class="${r.votes[v] === 'yes' ? 'real on' : ''}">ある</button>
+        <button data-act="vote" data-i="${v}" data-v="no" class="${r.votes[v] === 'no' ? 'fake on' : ''}">ない</button></div>`).join('')}
+      <div class="row"><button class="primary big" data-act="toReveal" ${vs.every(v => r.votes[v]) ? '' : 'disabled'}>公開へ →</button></div></div>`;
+  }
+
+  // 秘密投票：「〇〇さんの番」画面 → 本人が押すと投票ボタンが出る → 次の人へ
+  const v = vs[r.vstep], name = esc(S.players[v].name);
+  if (!r.vopen) return `<div class="panel">${phaseHead('投票')}<div class="cover stack">
+      <div class="eyes">🙈</div>
+      <p class="muted">${r.vstep + 1} / ${vs.length} 人目</p>
+      <div class="who">${name} さんの投票</div>
+      <p>${name} さん以外は画面から目をそらしてください。</p>
+      <button class="primary big" data-act="openVote">${name} です。投票する</button></div></div>`;
+  return `<div class="panel">${phaseHead('投票')}<div class="cover stack">
+      <div class="who">${name} さん</div>
+      <div class="bigword">${esc(wordStr())}</div>
+      <p>この単語は辞書に…</p>
+      <div class="row vote-btns">
+        <button class="real big" data-act="vote" data-v="yes">ある</button>
+        <button class="fake big" data-act="vote" data-v="no">ない</button></div></div></div>`;
+}
+
+// ---------- ⑥ 公開 ----------
+// 辞書データ（dict.js の DICT）が読み込めているか
+const dictLoaded = () => typeof DICT !== 'undefined';
+// 語の種類。dict.js では表記の後ろに「#pa」のように印がついている（印なし＝普通の語）
+const KIND_LABEL = { p:'固有名詞', a:'古語', d:'方言', s:'俗語' };
+// 設定でその種類を認めているか（古い保存データには dictKinds がないので、ないときは認める）
+const kindOn = k => !S.settings.dictKinds || S.settings.dictKinds[k] !== false;
+// 辞書の表記を全部引く。[{form:'織田信長', kinds:'p', ok:true}, …]。読みがなければ null。
+// ok … 設定で認めている種類か（印が複数あるときは、全部認めているときだけ ok）
+// カタカナで入力された単語（実物カードモード）も、ひらがなに直して引く。
+function dictEntries(word){
+  if (!dictLoaded()) return null;
+  const hira = [...word].map(c => c >= 'ァ' && c <= 'ヶ' ? String.fromCharCode(c.charCodeAt(0) - 0x60) : c).join('');
+  const parse = x => {
+    const [form, kinds = ''] = x.split('#');
+    return { form, kinds, ok: [...kinds].every(kindOn) };
+  };
+  if (DICT[hira]) return DICT[hira].split('|').map(parse);
+  // 「形容詞＋さ」「形容動詞＋さ」：見出し語になくても、もとの形容詞（卑しい→卑しさ）や
+  // 形容動詞（静か→静かさ）が辞書にあれば認める（設定で切り替え）
+  const stem = hira.endsWith('さ') ? hira.slice(0, -1) : '';
+  const adj = stem && ((typeof ADJ_I !== 'undefined' && ADJ_I[stem + 'い'])
+                    || (typeof ADJ_NA !== 'undefined' && ADJ_NA[stem]));
+  if (saOn() && adj){
+    const e = parse(adj);
+    return [{ ...e, form: e.form + '＋さ' }];
+  }
+  return null;
+}
+// 「形容詞・形容動詞＋さ」を認めるか（古い保存データには saForm がないので、ないときは認める）
+const saOn = () => S.settings.saForm !== false;
+// 本物の判定で意味も確かめるか（古い保存データには meaningCheck がないので、ないときは確かめる）
+const meaningOn = () => S.settings.meaningCheck !== false;
+// 辞書を引く。設定で認めている表記があればその一覧（例：['橋','箸','端']）、なければ null。
+function dictLookup(word){
+  const es = (dictEntries(word) || []).filter(e => e.ok);
+  return es.length ? es.map(e => e.form) : null;
+}
+// 表記に種類の印をつけて表示する（例：「をかし〔古語〕」）
+const entryHTML = e => esc(e.form) + (e.kinds ? `<span class="muted small">〔${[...e.kinds].map(k => KIND_LABEL[k]).join('・')}〕</span>` : '');
+// 公開画面に出す辞書の結果（辞書データがなければ空文字）
+function dictBox(){
+  if (!dictLoaded()) return '';
+  const es = dictEntries(wordStr()) || [];
+  const ok = es.filter(e => e.ok), off = es.filter(e => !e.ok);
+  const offNote = off.length ? `<div class="muted small">設定で認めていない種類：${off.map(entryHTML).join('・')}</div>` : '';
+  return ok.length
+    ? `<div class="dictbox ok">✓ 辞書にあり：<b>${ok.map(entryHTML).join('・')}</b>${offNote}</div>`
+    : `<div class="dictbox ng">✗ 辞書に見出し語なし${offNote}</div>`;
+}
+// ★を何文字目に、何の文字として使ったか（★なしなら空文字）
+function wildInfo(){
+  const i = R().word.findIndex(t => t.wild);
+  return i < 0 ? '' : `★は ${i + 1}文字目の「${esc(R().word[i].wch)}」でした`;
+}
+// ---------- 振り返り：この手札で作れた単語 ----------
+// 公開画面の結果の下に「この手札で作れた単語」を1つ自動で表示する（ボタンなし。1ターンに1回だけ選ぶ）。
+// 手札（★を含む）を全部使って作れる本物の単語（なければ1枚捨てて作れる単語）を辞書から探し、1つ選んで見せる。
+// 探し方：辞書の読みを「必要なカードの組」（清音の並べ替え）に直した索引を一度だけ作り、
+// 手札の組（★はあいうえお…の46通りを試す）で引く。
+
+// 濁音・半濁音・小さい文字 → 元のカード（例：が→か、ぱ→は、っ→つ）
+const TO_BASE = {};
+[[DAKU_FROM, DAKU_TO], [HAN_FROM, HAN_TO], [SMALL_FROM, SMALL_TO]]
+  .forEach(([F, T]) => [...T].forEach((t, i) => { TO_BASE[t] = F[i]; }));
+// 読みを、作るのに必要なカードの組に直す（「ー」は伸ばす母音のカードとして数える）。
+// 例：「こーひー」→「いおこひ」（並べ替えたもの）。カードで作れない読みは null
+function cardKey(reading){
+  const chars = [...reading], out = [];
+  for (let i = 0; i < chars.length; i++){
+    let c = chars[i] === LONG ? longVowelAt(chars, i) : chars[i];
+    c = c && (TO_BASE[c] || c);
+    if (!c || !BASE46.includes(c)) return null;
+    out.push(c);
+  }
+  return out.sort().join('');
+}
+// 索引：カードの組 → その組で作れる読みの一覧。初めて使うときに作る（数百ミリ秒かかる）
+let anagramIndex = null;
+function getAnagramIndex(){
+  if (anagramIndex) return anagramIndex;
+  anagramIndex = new Map();
+  const put = w => {
+    const k = cardKey(w);
+    if (!k) return;
+    if (!anagramIndex.has(k)) anagramIndex.set(k, []);
+    anagramIndex.get(k).push(w);
+  };
+  Object.keys(DICT).forEach(put);
+  // 「形容詞・形容動詞＋さ」の形も入れておく（認めるかどうかは引くときに dictLookup が設定を見る）
+  if (typeof ADJ_I !== 'undefined')  Object.keys(ADJ_I).forEach(k => put(k.slice(0, -1) + 'さ'));
+  if (typeof ADJ_NA !== 'undefined') Object.keys(ADJ_NA).forEach(k => put(k + 'さ'));
+  return anagramIndex;
+}
+// cards（元のカードの配列）と★の枚数 wild で、全部使って作れる本物の単語 [{w, forms}]
+function makeableWords(cards, wild){
+  const idx = getAnagramIndex(), found = new Set();
+  const look = cs => (idx.get([...cs].sort().join('')) || []).forEach(w => found.add(w));
+  if (wild) [...BASE46].forEach(c => look([...cards, c]));
+  else look(cards);
+  return [...found].map(w => ({ w, forms: dictLookup(w) })).filter(x => x.forms);
+}
+// 今のターンの手札（元のカードの配列と★の有無）
+function handCards(){
+  const r = R();
+  if (S.settings.deckMode === 'physical'){
+    // 実物カードモード：入力された単語を元のカードに直す
+    const chars = [...wordStr()].map(c => c >= 'ァ' && c <= 'ヶ' ? String.fromCharCode(c.charCodeAt(0) - 0x60) : c);
+    const key = cardKey(chars.join(''));
+    return { cards: key ? [...key] : [], wild: 0 };
+  }
+  return { cards: r.word.filter(t => !t.wild).map(t => t.base), wild: r.word.filter(t => t.wild).length };
+}
+// よく使う語の読み（dict.js の COMMON_WORDS）。初めて使うときに作る
+let commonSet = null;
+const isCommon = w => (commonSet ||= new Set(typeof COMMON_WORDS !== 'undefined' ? COMMON_WORDS.split('|') : [])).has(w);
+// 重み付きで1つ選ぶ：よく使う語は 19、それ以外は 1 の重み
+function weightedPick(xs){
+  const wt = x => isCommon(x.w) ? 19 : 1;
+  let t = Math.random() * xs.reduce((a, x) => a + wt(x), 0);
+  for (const x of xs){ t -= wt(x); if (t < 0) return x; }
+  return xs[xs.length - 1];
+}
+// 「作れた単語」を1つ選んで r.anagramPick に入れる（1ターンに1回だけ。結果画面を最初に出したときに選び、
+// その後は画面を描き直しても、辞書判定をやり直しても変わらない。r.anagramPick は保存されるので再読み込みでも同じ）。
+// 一覧で見せると何度も遊ぶうちに並び方で答えが分かってしまうので、
+// よく使う語ほど選ばれやすいランダムで1語だけ見せる。
+// 手札全部で作れる単語（今回の単語は除く）があればその中から、なければ1枚捨てて作れる単語から選ぶ。
+function pickAnagram(){
+  const r = R(), { cards, wild } = handCards(), me = wordStr();
+  const all = makeableWords(cards, wild).filter(x => x.w !== me);
+  if (all.length){ r.anagramPick = { ...weightedPick(all), drop:null }; return; }
+  const more = [];
+  if (cards.length + wild - 1 >= minCards()){
+    const seen = new Set([me]);
+    [...new Set(cards)].forEach(c => {
+      const rest = [...cards]; rest.splice(rest.indexOf(c), 1);
+      makeableWords(rest, wild).forEach(x => { if (!seen.has(x.w)){ seen.add(x.w); more.push({ ...x, drop: c }); } });
+    });
+  }
+  r.anagramPick = more.length ? weightedPick(more) : { w:null };
+}
+function anagramHTML(){
+  const r = R();
+  if (!dictLoaded()) return '';
+  if (r.anagramPick === undefined) pickAnagram();   // このターンで初めて表示するときだけ選ぶ
+  const { cards, wild } = handCards(), x = r.anagramPick;
+  const body = !x.w
+    ? '<p>この手札では、ほかに作れる単語は見つかりませんでした。</p>'
+    : `<p class="small">${x.drop ? `「${esc(x.drop)}」を1枚捨てれば、` : '手札を全部使って、'}たとえばこんな単語が作れました。</p>
+       <div class="bigword sub">${esc(x.w)}</div>
+       <p style="text-align:center" class="small">${x.forms.slice(0, 3).map(esc).join('・')}</p>`;
+  return `<div class="subpanel stack"><h3 style="margin-top:0">💡 この手札で作れた単語</h3>
+    <p class="muted small">手札：${cards.map(esc).join('・')}${wild ? '・★' : ''}</p>
+    ${body}</div>`;
+}
+
+function renderReveal(){
+  const r = R(), vs = voters(), p = parentIdx();
+  const decl = r.declare === 'real' ? '<span class="badge real">本物</span>' : '<span class="badge fake">偽物</span>';
+  let html = `<div class="panel stack">${phaseHead('公開')}
+    <div class="bigword">${esc(wordStr())}</div>
+    <p class="center" style="font-size:20px">${esc(S.players[p].name)} さんの宣言：${decl}
+      ${wildInfo() ? `<br><span class="muted small">${wildInfo()}</span>` : ''}</p>
+    <div class="votes">${vs.map(v => `<span class="vchip">${esc(S.players[v].name)}<b class="${r.votes[v] === 'yes' ? 'yes' : 'no'}">${r.votes[v] === 'yes' ? 'ある' : 'ない'}</b></span>`).join('')}</div>`;
+
+  // 「本物」と宣言していて辞書の判定がまだなら、判定ボタンを出す
+  if (r.declare === 'real' && r.dict === null){
+    // 辞書データがあれば自動で引いて表記を見せ、意味が合っているかだけ人が判断する
+    if (dictLoaded()){
+      const found = !!dictLookup(wordStr());
+      // 意味の判定を省略する設定：綴りが辞書にあれば本物
+      if (!meaningOn()) return html + `<h3>辞書の判定</h3>${dictBox()}
+        <p class="small">${found
+          ? '意味の判定は省略中です。綴りが辞書にあるので本物です。'
+          : 'アプリの辞書には見出し語がありません。ほかの辞書で確かめて載っていた場合は、手動で本物にできます。'}</p>
+        <div class="row">${found
+          ? `<button class="real big" data-act="dict" data-v="yes">本物として進む</button>
+             <button data-act="dict" data-v="no">宣言違反にする（手動）</button>`
+          : `<button class="primary big" data-act="dict" data-v="no">宣言違反として進む</button>
+             <button data-act="dict" data-v="yes">ほかの辞書に載っていた（手動で本物にする）</button>`}</div></div>`;
+      return html + `<h3>辞書の判定</h3>${dictBox()}
+        <p class="small">${found
+          ? '親が説明した意味が、上の表記のどれかと合っていれば本物です。綴りがあっても意味が違えば「意味が違った」を押してください。'
+          : 'アプリの辞書には見出し語がありません。ほかの辞書で確かめて載っていた場合は、手動で本物にできます。'}</p>
+        <div class="row">${found
+          ? `<button class="real big" data-act="dict" data-v="yes">意味が合っていた</button>
+             <button class="big" data-act="dict" data-v="no">意味が違った</button>`
+          // 辞書データの抜けに備えた保険：手動で本物にできる
+          : `<button class="primary big" data-act="dict" data-v="no">宣言違反として進む</button>
+             <button data-act="dict" data-v="yes">ほかの辞書に載っていた（手動で本物にする）</button>`}</div></div>`;
+    }
+    // 辞書データがない場合は、手元の辞書で調べてもらう
+    if (!meaningOn()) return html + `<h3>辞書で「${esc(wordStr())}」を確認してください</h3>
+      <p class="small">意味の判定は省略中です。綴りが見出し語として載っていれば本物です（カタカナ語も可）。</p>
+      <div class="row"><button class="real big" data-act="dict" data-v="yes">載っていた</button>
+      <button class="big" data-act="dict" data-v="no">載っていなかった</button></div></div>`;
+    return html + `<h3>辞書で「${esc(wordStr())}」を確認してください</h3>
+      <p class="small">親が説明した意味で載っていれば本物です（カタカナ語も可）。綴りが載っていても、意味が違えば「載っていなかった」を押してください。</p>
+      <div class="row"><button class="real big" data-act="dict" data-v="yes">その意味で載っていた</button>
+      <button class="big" data-act="dict" data-v="no">載っていなかった</button></div></div>`;
+  }
+
+  // 「偽物」と宣言していて判定がまだなら、綴りが辞書にないかを確かめる（意味は問わない）
+  if (r.declare === 'fake' && r.dict === null){
+    if (dictLoaded()){
+      const found = !!dictLookup(wordStr());
+      return html + `<h3>辞書の判定</h3>${dictBox()}
+        <p class="small">${found
+          ? 'この綴りは辞書にあります。偽物と宣言しても、実在する言葉として扱い、親は減点です（意味は問いません）。'
+          : '辞書にありません。偽物として進みます。'}</p>
+        <div class="row">${found
+          ? `<button class="primary big" data-act="dict" data-v="yes">実在として進む（親は減点）</button>
+             <button data-act="dict" data-v="no">別の言葉なので偽物のまま（手動）</button>`
+          : `<button class="primary big" data-act="dict" data-v="no">偽物として進む</button>
+             <button data-act="dict" data-v="yes">ほかの辞書に載っていた（手動で実在にする）</button>`}</div></div>`;
+    }
+    return html + `<h3>辞書で「${esc(wordStr())}」を確認してください</h3>
+      <p class="small">偽物と宣言しても、この綴りが辞書に載っていれば実在として扱い、親は減点です（意味は問いません）。</p>
+      <div class="row"><button class="primary big" data-act="dict" data-v="no">載っていなかった（偽物）</button>
+      <button data-act="dict" data-v="yes">載っていた（実在・親は減点）</button></div></div>`;
+  }
+
+  // 辞書の結果も見せる
+  html += dictBox();
+
+  // 結果と得点（「次のターンへ」を押すまで S には反映しない）
+  const res = computeResult();
+  // 結果の帯（本物＝緑、偽物＝紫、宣言違反・実在＝赤）
+  const label = { real:'本物でした！', fake:'偽物でした！', violation:'宣言違反', exists:'実在しました' }[res.truth];
+  const note = { violation:'本物と宣言したのに、辞書と一致しませんでした', exists:'偽物と宣言したのに、辞書に載っていました' }[res.truth];
+  const delta = d => `<span class="delta ${d > 0 ? 'plus' : d < 0 ? 'minus' : 'zero'}">${d > 0 ? '+' : ''}${d}</span>`;
+  const how = isPenalty(res.truth)
+    ? `親は −${res.N}×${S.settings.penalty}、「${res.truth === 'exists' ? 'ある' : 'ない'}」と答えた人は +${res.N}`
+    : `親は ${res.unit}点 × ${res.truth === 'real' ? '疑った' : '信じた'}人数 ${res.fooled}人`
+      + (res.bonus ? ` ＋ 成立ボーナス ${res.bonus}点` : '')
+      + `、当てた人は +${res.N}`;
+  const isLast = S.turn + 1 >= P() * S.settings.cycles;
+  html += `<div class="result ${res.truth}">
+      <div class="big">${label}</div>
+      ${note ? `<div class="small">${note}</div>` : ''}
+      <div class="how">${res.N}枚 ・ ${how}</div></div>
+    <table><tr><th>プレイヤー</th><th>このターン</th><th>合計</th></tr>
+    ${S.players.map((pl, i) => `<tr><td>${esc(pl.name)}${i === p ? '<span class="tag">親</span>' : ''}</td>
+      <td>${delta(res.d[i])}</td>
+      <td>${pl.score} → <b>${pl.score + res.d[i]}</b></td></tr>`).join('')}</table>
+    ${anagramHTML()}
+    <div class="row"><button data-act="redoDict">辞書判定をやり直す</button>
+    <button class="primary big" data-act="next">${isLast ? '最終結果へ →' : '次のターンへ →'}</button></div></div>`;
+  return html;
+}
+
+// ---------- 終了画面（順位＋振り返り） ----------
+function renderEnd(){
+  const sorted = S.players.map((p, i) => ({ ...p, i })).sort((a, b) => b.score - a.score);
+  // 同点は同じ順位にする
+  let rank = 0, prev = null;
+  const rows = sorted.map((p, k) => {
+    if (p.score !== prev){ rank = k + 1; prev = p.score; }
+    const medal = ['🥇', '🥈', '🥉'][rank - 1] || '';
+    return `<tr class="${rank === 1 ? 'top' : ''}"><td>${medal} ${rank}位</td><td>${esc(p.name)}</td><td><b>${p.score}</b></td></tr>`;
+  }).join('');
+  const winners = sorted.filter(p => p.score === sorted[0].score);
+  return `<div class="panel stack"><h2>ゲーム終了</h2>
+    <div class="winner"><div class="crown">🏆</div>
+      <div class="name">${winners.map(p => esc(p.name)).join('、')}</div>
+      <div class="muted">${winners.length > 1 ? '同点で優勝' : '優勝'} ・ ${sorted[0].score}点</div></div>
+    <table class="rank"><tr><th>順位</th><th>名前</th><th>得点</th></tr>${rows}</table>
+    <div class="row"><button class="primary big" data-act="again">同じ設定でもう一度 →</button><button data-act="toSetup">設定に戻る</button></div></div>
+    ${renderStats()}`;
+}
+
+// ---------- 右の欄：履歴 ----------
+// 履歴の単語。★を使った文字には下線を引く
+function logWord(l){
+  const chars = [...l.word];
+  if (!(l.wildPos >= 0) || l.wildPos >= chars.length) return esc(l.word);
+  return chars.map((ch, i) => i === l.wildPos ? `<u title="★">${esc(ch)}</u>` : esc(ch)).join('');
+}
+function renderLog(){
+  if (!S.log.length) return '';
+  const lab = { real:'本物', fake:'偽物', violation:'違反', exists:'実在' };
+  return `<div class="panel"><h3 style="margin-top:0">履歴</h3><table>
+    <tr><th>#</th><th>親</th><th>単語</th><th>枚</th><th>結果</th></tr>
+    ${S.log.slice().reverse().map(l => `<tr><td>${l.turn}</td><td>${esc(l.parent)}</td><td>${logWord(l)}</td><td>${l.N}</td><td>${lab[l.truth]}</td></tr>`).join('')}</table>
+    <p class="muted small">投票の傾向や単語の長さを見て、ルール調整の参考にしてください。</p></div>`;
+}
+
+// ---------- 右の欄：得点・早見表・履歴 ----------
+function renderSide(){
+  if (S.phase === 'setup') return `<div class="panel"><h3 style="margin-top:0">遊び方</h3>
+    <p class="small">1台のPCをみんなで囲んで遊ぶテスト版です。説明と質問は口頭で行い、山札・タイマー・投票・得点計算はアプリが担当します。</p>
+    <p class="small">ゲーム中の状態はこのブラウザに保存されるので、誤ってページを閉じても続きから遊べます。</p>
+    <p class="small">${dictLoaded()
+      ? `辞書データ：${Object.keys(DICT).length.toLocaleString()}語を読み込み済み。公開画面で自動判定します。<br>出典：JMdict（© EDRDG、CC BY-SA 4.0）、日本語版ウィクショナリー（CC BY-SA、kaikki.org 経由）`
+      : '<b>辞書データ（dict.js）が見つかりません。</b>index.html と同じフォルダに置くと、公開画面で自動判定できます。'}</p></div>`;
+
+  const p = S.phase === 'end' ? -1 : parentIdx();  // 親の印を付ける人（終了後は付けない）
+  // 早見表で色付けする枚数：引いている最中は手札の枚数、それ以降は単語の枚数
+  let hl = 0;
+  if (S.round && S.phase !== 'end') hl = S.phase === 'draw' ? S.round.hand.length : cardCount();
+  return `<div class="panel score-list"><h3 style="margin-top:0">得点</h3>
+    ${S.players.map((pl, i) => `<div class="p ${i === p ? 'parent' : ''}">
+      <span>${esc(pl.name)}${i === p ? '<span class="tag">親</span>' : ''}<br>
+      <span class="muted small">捨て札権 残り${pl.discards}</span></span>
+      <span class="pts">${pl.score}</span></div>`).join('')}</div>
+    <div class="panel"><h3 style="margin-top:0">早見表（親・1人あたり）</h3>${ptsTableHTML(hl)}
+    <p class="muted small">親：本物なら疑った人数、偽物なら信じた人数を掛ける${bonusMode() === 'none' ? '' : `。本物が成立したら${bonusMode() === 'count' ? '枚数' : '本物の点'}分を足す`}。当てた人：枚数そのまま。</p></div>
+    ${renderLog()}`;
+}
+
+// 画面全体を作り直して、状態を保存する
+function render(){
+  const pages = { setup:renderSetup, draw:renderDraw, arrange:renderArrange, explain:renderExplain,
+                  question:renderQuestion, vote:renderVote, reveal:renderReveal, end:renderEnd };
+  document.getElementById('main').innerHTML = pages[S.phase]();
+  document.getElementById('side').innerHTML = renderSide();
+  document.getElementById('hinfo').textContent = (S.phase === 'setup' || S.phase === 'end') ? 'テスト版'
+    : `${cycleNo()} / ${S.settings.cycles} 周目　ターン ${S.turn % P() + 1} / ${P()}`;
+  paintTimer();
+  save();
+}
+
+/* ============================================================
+    [11] 振り返り集計（終了画面の下に出る）
+    S.log の各ターンの記録から数える。
+    「予想を外した」＝ 本物なのに「ない」、偽物・宣言違反なのに「ある」と答えたこと。
+   ============================================================ */
+function renderStats(){
+  const L = S.log.filter(l => l.votes);  // 投票の記録があるターンだけ使う
+  if (!L.length) return '';
+  const pct = (a, b) => b ? Math.round(a / b * 100) + '%' : '—';
+  const sum = (ls, f) => ls.reduce((s, l) => s + f(l), 0);
+  const lab = { real:'本物', fake:'偽物', violation:'宣言違反', exists:'偽物と言って実在' };
+
+  // 本物・偽物・宣言違反ごとの回数、平均枚数、予想を外した票の数
+  const kinds = ['real','fake','violation','exists'].map(k => {
+    const ls = L.filter(l => l.truth === k);
+    return { k, n: ls.length, wrong: sum(ls, l => l.wrong), all: sum(ls, l => l.nv),
+              avgN: ls.length ? (sum(ls, l => l.N) / ls.length).toFixed(1) : '—' };
+  }).filter(x => x.n);
+
+  // 枚数ごと
+  const lens = [...new Set(L.map(l => l.N))].sort((a, b) => a - b);
+  const cellFor = ls => ls.length ? `${ls.length}回（外れ ${pct(sum(ls, l => l.wrong), sum(ls, l => l.nv))}）` : '—';
+
+  // プレイヤーごと
+  const ps = S.players.map((pl, i) => {
+    const asP = L.filter(l => l.p === i);                  // 親だったターン
+    const asV = L.filter(l => l.p !== i && l.votes[i]);    // 投票したターン
+    const ok  = asV.filter(l => l.votes[i] === rightVote(l.truth)).length;
+    return {
+      name: pl.name,
+      turns: asP.length,
+      real: asP.filter(l => l.truth === 'real').length,
+      fake: asP.filter(l => l.truth === 'fake').length,
+      fooled: sum(asP, l => isPenalty(l.truth) ? 0 : l.wrong),  // だませた人数（computeResult の fooled と同じ考え方）
+      chances: sum(asP, l => l.nv),
+      ok, votes: asV.length,
+      used: S.settings.cycles - pl.discards,                        // 使った捨て札権
+      best: asP.reduce((m, l) => Math.max(m, l.d[i]), 0),           // 親として1ターンで取った最高点
+    };
+  });
+
+  // 1ターンで親が取った最高点と、全員の合計点に対する割合
+  const maxSwing = L.reduce((m, l) => Math.max(m, l.d[l.p]), 0);
+  const total = S.players.reduce((s, p) => s + p.score, 0);
+
+  return `<div class="panel stack"><h2>振り返り</h2>
+    <h3>本物と偽物</h3>
+    <table><tr><th></th><th>回数</th><th>平均枚数</th><th>予想を外した割合</th></tr>
+      ${kinds.map(x => `<tr><td>${lab[x.k]}</td><td>${x.n}</td><td>${x.avgN}</td><td>${pct(x.wrong, x.all)}（${x.wrong}/${x.all}票）</td></tr>`).join('')}</table>
+    <p class="muted small">「予想を外した割合」＝ 本物・実在なら「ない」、偽物・宣言違反なら「ある」と答えた票の割合。どちらかだけが極端に高いなら、そちらが強すぎる可能性があります。</p>
+
+    <h3>枚数ごと</h3>
+    <table><tr><th>枚数</th><th>本物</th><th>偽物・宣言違反・実在</th></tr>
+      ${lens.map(n => `<tr><td>${n}枚</td><td>${cellFor(L.filter(l => l.N === n && l.truth === 'real'))}</td><td>${cellFor(L.filter(l => l.N === n && l.truth !== 'real'))}</td></tr>`).join('')}</table>
+    <p class="muted small">5枚以上の偽物の「外れ」が10%を超えるなら、設定で「偽物は1段下」を試してみてください。</p>
+
+    <h3>プレイヤーごと</h3>
+    <table><tr><th>名前</th><th>親（本物/偽物）</th><th>だませた</th><th>見抜けた</th><th>捨て札権</th><th>1ターン最高</th></tr>
+      ${ps.map(p => `<tr><td>${esc(p.name)}</td><td>${p.turns}回（${p.real}/${p.fake}）</td><td>${p.fooled}/${p.chances}人</td>
+        <td>${pct(p.ok, p.votes)}（${p.ok}/${p.votes}）</td><td>${p.used}回使用</td><td>${p.best}点</td></tr>`).join('')}</table>
+    <p class="muted small">1ターンで親が取った最高点は ${maxSwing}点（全員の合計点 ${total}点の ${pct(maxSwing, total)}）。この割合が大きすぎると、1回で勝負が決まるゲームになっています。</p>
+  </div>`;
+}
+
+// 最初の画面を表示
+render();
+</script>
+</body>
+</html>
