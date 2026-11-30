@@ -256,6 +256,17 @@
   .score-list .p .pts{font-size:24px;font-weight:bold;font-variant-numeric:tabular-nums}
   .tag{font-size:11px;background:var(--accent);color:#fff;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:1px}  /* 「親」の印 */
 
+  /* ---------- 折り畳み（<details class="fold">）。見出しを押すと開閉する ---------- */
+  details.fold>summary{list-style:none;display:flex;align-items:center;gap:8px;flex-wrap:wrap;cursor:pointer;user-select:none}
+  details.fold>summary::-webkit-details-marker{display:none}
+  details.fold>summary::before{content:'▶';font-size:11px;color:var(--muted);transition:transform .15s}
+  details.fold[open]>summary::before{transform:rotate(90deg)}
+  details.fold>summary h3{margin:0;display:inline}
+  details.fold>summary .fold-note{font-size:12px;color:var(--muted);font-weight:normal}
+  details.fold[open]>summary{margin-bottom:10px}
+  details.fold>summary:hover h3{color:var(--accent-dark)}
+  details.fold[open]>summary .when-closed{display:none}   /* 閉じているときだけ出す注記 */
+
   /* ---------- ルールの説明（ポップアップ） ---------- */
   details summary{cursor:pointer;font-weight:bold}
   dialog{border:none;border-radius:16px;max-width:640px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.25)}
@@ -1055,10 +1066,54 @@ function phaseHead(title){
   return `<ol class="steps">${steps}</ol>
     <div class="phase-head"><h2>${title}</h2><span class="chip parent">親：${esc(S.players[parentIdx()].name)}</span></div>`;
 }
+// ---------- 折り畳みの開閉 ----------
+// 設定のルール欄・早見表・履歴・「作れた単語」を <details data-fold="名前"> で畳めるようにする。
+// render() は画面を丸ごと作り直すので、開閉の状態は UI に覚えておき、作り直すときに open を付け直す。
+// UI は見た目だけの記録なので、ゲームの状態 S とは別の名前でこのブラウザに保存する。
+const UI_KEY = 'konotango-ui';
+let UI;
+try { UI = JSON.parse(localStorage.getItem(UI_KEY)) || {}; } catch(e) { UI = {}; }
+// 最初の状態：ルール設定・履歴・作れた単語は閉じる、早見表は開く
+const FOLD_DEFAULT = { setup:false, pts:true, log:false };
+// そのターンの印（ターン番号・単語・選ばれた単語）。新しいゲームの同じターン番号と区別するため
+const anagramKey = () => [S.turn, wordStr(), R() && R().anagramPick && R().anagramPick.w].join('|');
+// 開いておくなら 'open'（<details> にそのまま書く）
+function foldOpen(k){
+  // 「作れた単語」は毎ターン閉じた状態から始める（開いたターンの印を覚えておく）
+  if (k === 'anagram') return UI.anagramKey === anagramKey() ? 'open' : '';
+  return (k in UI ? UI[k] : FOLD_DEFAULT[k]) ? 'open' : '';
+}
+// 開閉されたら覚える（toggle は親に伝わらないので、捕捉の段階で受け取る）
+document.addEventListener('toggle', e => {
+  const k = e.target.dataset && e.target.dataset.fold;
+  if (!k) return;
+  if (k === 'anagram') UI.anagramKey = e.target.open ? anagramKey() : null;
+  else UI[k] = e.target.open;
+  try { localStorage.setItem(UI_KEY, JSON.stringify(UI)); } catch(err) {}
+  // ルール設定を閉じたら、入力中の内容を読み取って要約の1行を最新にする
+  if (k === 'setup' && !e.target.open && S.phase === 'setup'){ readSetup(); render(); }
+}, true);
+
 // 引いたばかりのカードに出てくる動きを付けるための記録（見た目だけ。S には入れない）
 let lastDrawnId = null;
 
 // ---------- 設定画面 ----------
+// 畳んだ「ルール設定」の横に出す、今の設定の要約（例：2周 ・ 各60秒 ・ ★あり ・ 最低3枚 …）
+function setupSummary(){
+  const st = S.settings;
+  const time = st.noLimit ? '時間制限なし'
+    : (st.tDraw === st.tArrange && st.tArrange === st.tExplain) ? `各${st.tDraw}秒` : `${st.tDraw}/${st.tArrange}/${st.tExplain}秒`;
+  const pts = { fib:'加速', v3:'偽物1段下', linear:'枚数そのまま' }[scoreMode()];
+  const kinds = Object.keys(KIND_LABEL).filter(k => !kindOn(k)).map(k => KIND_LABEL[k]);
+  return [
+    `${st.cycles}周`, time,
+    st.deckMode === 'app' ? 'アプリの山札' : '実物カード',
+    `★${wildOn() ? 'あり' : 'なし'}`, `最低${minCards()}枚`, `点数：${pts}`,
+    `意味の判定${meaningOn() ? 'あり' : 'なし'}`,
+    ...(kinds.length ? [`${kinds.join('・')}は認めない`] : []),
+    st.voteMode === 'secret' ? '秘密投票' : 'まとめて投票',
+  ].join(' ・ ');
+}
 function renderSetup(){
   const st = S.settings;
   const preset = presetOf(st.deckText);
@@ -1076,6 +1131,9 @@ function renderSetup(){
       <div><button data-act="addPlayer" ${st.names.length >= 6 ? 'disabled' : ''}>＋ プレイヤーを追加</button></div>
     </div>
 
+    <details class="fold subpanel" data-fold="setup" ${foldOpen('setup')}>
+      <summary><h3>ルール設定</h3><span class="fold-note">${esc(setupSummary())}</span></summary>
+      <div class="stack">
     <div class="setup-sec subpanel">
       <h3>進行</h3>
       <div class="grid2">
@@ -1146,6 +1204,9 @@ function renderSetup(){
       </details>
       <p class="muted small">「見出し語の頻度」は JMdict（© EDRDG、CC BY-SA 4.0）のよく使う語 約3万語の読みから集計しました。小さい文字は元の文字として数えているので、「ゅ・ょ」が多い分「ゆ・よ」が多めです。</p>
     </div>
+
+      </div>
+    </details>
 
     <div class="row"><button class="primary big" data-act="start">ゲーム開始 →</button></div>
   </div>`;
@@ -1469,9 +1530,11 @@ function anagramHTML(){
     : `<p class="small">${x.drop ? `「${esc(x.drop)}」を1枚捨てれば、` : '手札を全部使って、'}たとえばこんな単語が作れました。</p>
        <div class="bigword sub">${esc(x.w)}</div>
        <p style="text-align:center" class="small">${x.forms.slice(0, 3).map(esc).join('・')}</p>`;
-  return `<div class="subpanel stack"><h3 style="margin-top:0">💡 この手札で作れた単語</h3>
+  return `<details class="fold subpanel" data-fold="anagram" ${foldOpen('anagram')}>
+    <summary><h3>💡 この手札で作れた単語</h3><span class="fold-note when-closed">押すと表示</span></summary>
+    <div class="stack">
     <p class="muted small">手札：${cards.map(esc).join('・')}${wild ? '・★' : ''}</p>
-    ${body}</div>`;
+    ${body}</div></details>`;
 }
 
 function renderReveal(){
@@ -1599,10 +1662,10 @@ function logWord(l){
 function renderLog(){
   if (!S.log.length) return '';
   const lab = { real:'本物', fake:'偽物', violation:'違反', exists:'実在' };
-  return `<div class="panel"><h3 style="margin-top:0">履歴</h3><table>
+  return `<details class="fold panel" data-fold="log" ${foldOpen('log')}><summary><h3>履歴</h3><span class="fold-note">${S.log.length}ターン</span></summary><table>
     <tr><th>#</th><th>親</th><th>単語</th><th>枚</th><th>結果</th></tr>
     ${S.log.slice().reverse().map(l => `<tr><td>${l.turn}</td><td>${esc(l.parent)}</td><td>${logWord(l)}</td><td>${l.N}</td><td>${lab[l.truth]}</td></tr>`).join('')}</table>
-    <p class="muted small">投票の傾向や単語の長さを見て、ルール調整の参考にしてください。</p></div>`;
+    <p class="muted small">投票の傾向や単語の長さを見て、ルール調整の参考にしてください。</p></details>`;
 }
 
 // ---------- 右の欄：得点・早見表・履歴 ----------
@@ -1623,8 +1686,8 @@ function renderSide(){
       <span>${esc(pl.name)}${i === p ? '<span class="tag">親</span>' : ''}<br>
       <span class="muted small">捨て札権 残り${pl.discards}</span></span>
       <span class="pts">${pl.score}</span></div>`).join('')}</div>
-    <div class="panel"><h3 style="margin-top:0">早見表（親・1人あたり）</h3>${ptsTableHTML(hl)}
-    <p class="muted small">親：本物なら疑った人数、偽物なら信じた人数を掛ける${bonusMode() === 'none' ? '' : `。本物が成立したら${bonusMode() === 'count' ? '枚数' : '本物の点'}分を足す`}。当てた人：枚数そのまま。</p></div>
+    <details class="fold panel" data-fold="pts" ${foldOpen('pts')}><summary><h3>早見表（親・1人あたり）</h3></summary>${ptsTableHTML(hl)}
+    <p class="muted small">親：本物なら疑った人数、偽物なら信じた人数を掛ける${bonusMode() === 'none' ? '' : `。本物が成立したら${bonusMode() === 'count' ? '枚数' : '本物の点'}分を足す`}。当てた人：枚数そのまま。</p></details>
     ${renderLog()}`;
 }
 
